@@ -10,12 +10,14 @@ objective so that tier 1 = lowest risk and tier 6 = highest risk.
 Classification process (< 200 words)
 -------------------------------------
 1. Feature engineering – one row per PolicyID is constructed from the raw
-   telematics time-series.  Features capture speed behaviour (mean, max,
-   std, % above 120 km/h), lateral/longitudinal aggressiveness (mean &
-   std of accelerometer magnitude, rate of harsh-acceleration and
-   harsh-braking events), engine stress (mean RPM, % high-RPM, mean engine
-   load, mean throttle position), fuel efficiency (mean km/L), and trip
-   volume.
+   telematics time-series.  Features are entirely data-driven continuous
+   statistics (no hardcoded thresholds): speed (mean, max, std, 95th
+   percentile), full-distribution accelerometer magnitude (mean, std, 95th
+   percentile), z-axis acceleration tail statistics (95th & 5th percentile
+   to capture aggressive braking/acceleration extremes), engine behaviour
+   (mean & 95th-percentile RPM, mean engine load, mean throttle position),
+   fuel efficiency (mean km/L), and trip volume.  Percentile-based features
+   let the data distribution itself define what is "extreme" for each policy.
 
 2. Model comparison – KMeans and Gaussian-Mixture models are fitted with
    k ∈ {4, 5, 6} clusters on standardised features.  For each
@@ -49,13 +51,6 @@ warnings.filterwarnings("ignore")
 
 DATA_DIR = "data"
 
-# ---------------------------------------------------------------------------
-# Thresholds for driving-event classification
-# ---------------------------------------------------------------------------
-HIGH_SPEED_THRESHOLD_KPH = 120  # speed above which a reading is "high speed"
-HARSH_ACCEL_THRESHOLD = 0.5     # z-axis g-force above which = harsh acceleration
-HARSH_BRAKE_THRESHOLD = -0.5    # z-axis g-force below which = harsh braking
-HIGH_RPM_THRESHOLD = 3000       # RPM above which engine is under high stress
 # Regularisation added to GMM covariance diagonal for numerical stability
 GMM_REG_COVAR = 1e-5
 
@@ -104,29 +99,39 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
 # ---------------------------------------------------------------------------
 
 def engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
-    """Return a DataFrame with one row per PolicyID containing behavioural features."""
+    """Return a DataFrame with one row per PolicyID containing behavioural features.
+
+    All features are continuous distributional statistics (means, standard
+    deviations, percentiles).  No hardcoded thresholds are used; the data
+    distribution itself determines what constitutes extreme behaviour for
+    each policy.
+    """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
         speed = grp["gps_speed_kph"]
         x, y, z = grp["x"], grp["y"], grp["z"]
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
+        rpm = grp["rpm"]
 
         records.append(
             {
                 "PolicyID": policy_id,
-                # Speed
+                # Speed distribution (no threshold – let the data speak)
                 "mean_speed": speed.mean(),
                 "max_speed": speed.max(),
                 "std_speed": speed.std(),
-                "pct_high_speed": (speed > HIGH_SPEED_THRESHOLD_KPH).mean(),
-                # Accelerometer
+                "p95_speed": speed.quantile(0.95),
+                # Accelerometer magnitude distribution
                 "mean_accel_mag": accel_mag.mean(),
                 "std_accel_mag": accel_mag.std(),
-                "harsh_accel_rate": (z > HARSH_ACCEL_THRESHOLD).mean(),
-                "harsh_brake_rate": (z < HARSH_BRAKE_THRESHOLD).mean(),
-                # Engine
-                "mean_rpm": grp["rpm"].mean(),
-                "pct_high_rpm": (grp["rpm"] > HIGH_RPM_THRESHOLD).mean(),
+                "p95_accel_mag": accel_mag.quantile(0.95),
+                # z-axis tail statistics capture extreme braking/acceleration
+                # without a fixed cut-off; the percentile adapts to each policy
+                "p95_z_accel": z.quantile(0.95),   # upper tail → hard acceleration
+                "p05_z_accel": z.quantile(0.05),   # lower tail → hard braking
+                # Engine distribution
+                "mean_rpm": rpm.mean(),
+                "p95_rpm": rpm.quantile(0.95),
                 "mean_engine_load": grp["engine_load"].mean(),
                 "mean_throttle": grp["throttle_pos"].mean(),
                 # Efficiency / volume
