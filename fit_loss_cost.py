@@ -1,7 +1,7 @@
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
 
-from src.data.loaders import load_train
+from src.data.loaders import load_test, load_train
 
 Loss_Cost_data = load_train()
 
@@ -12,6 +12,7 @@ categorical_cols = [
     "drv_sex1",
     "vh_fuel",
     "vh_type",
+    "driver_risk_tier",
 ]
 
 for col in categorical_cols:
@@ -19,7 +20,7 @@ for col in categorical_cols:
 
 formula = """claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + 
              pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
-             vh_fuel + vh_type + vh_speed + vh_value + vh_weight"""
+             vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
 model = smf.glm(
     formula=formula,
@@ -30,3 +31,13 @@ model = smf.glm(
 result = model.fit()
 
 print(result.summary())
+
+# Produce predictions on the test set
+LC_test_data = load_test()
+for col in categorical_cols:
+    if col in LC_test_data.columns:
+        LC_test_data[col] = LC_test_data[col].astype("category")
+
+LC_test_data["predicted_claim_amount"] = result.predict(LC_test_data)
+LC_test_data.to_csv("data/LC_test_predictions.csv", index=False)
+print("\nTest-set predictions saved to data/LC_test_predictions.csv")
