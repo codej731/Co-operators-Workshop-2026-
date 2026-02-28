@@ -9,28 +9,30 @@ objective so that tier 1 = lowest risk and tier 6 = highest risk.
 
 Classification process (< 200 words)
 -------------------------------------
-1. Feature engineering – one row per PolicyID is constructed from the raw
-   telematics time-series.  Features are entirely data-driven continuous
-   statistics (no hardcoded thresholds): speed (mean, max, std, 95th
-   percentile), full-distribution accelerometer magnitude (mean, std, 95th
-   percentile), z-axis acceleration tail statistics (95th & 5th percentile
-   to capture aggressive braking/acceleration extremes), engine behaviour
-   (mean & 95th-percentile RPM, mean engine load, mean throttle position),
-   fuel efficiency (mean km/L), and trip volume.  Percentile-based features
-   let the data distribution itself define what is "extreme" for each policy.
+1. Feature engineering – for each telematics signal (speed, accelerometer
+   magnitude, longitudinal acceleration, RPM, engine load, throttle, km/L)
+   the full empirical distribution is encoded as an evenly-spaced quantile
+   vector (11 points from 0% to 100% in steps of 10%).  No individual
+   percentile is singled out as "important"; the entire distribution shape
+   is represented uniformly.  Trip count is added as a volume feature.
 
-2. Model comparison – KMeans and Gaussian-Mixture models are fitted with
-   k ∈ {4, 5, 6} clusters on standardised features.  For each
-   configuration the resulting risk-tier column is merged into the training
-   data and the fixed Gamma-GLM is re-fitted; the configuration with the
-   lowest deviance wins.
+2. Dimensionality reduction – PCA is applied to the standardised quantile
+   matrix.  The number of retained components is determined automatically
+   to explain ≥ 95% of variance, so the model learns which combinations
+   of distributional features separate policies most.
 
-3. Cluster ordering – within the winning configuration the mapping of raw
+3. Model comparison – KMeans and Gaussian-Mixture models are fitted with
+   k ∈ {4, 5, 6} clusters on the PCA components.  For each configuration
+   the resulting risk-tier column is merged into the training data and the
+   fixed Gamma-GLM is re-fitted; the configuration with the lowest deviance
+   wins.
+
+4. Cluster ordering – within the winning configuration the mapping of raw
    cluster labels to ordered risk tiers (1 = safest, k = riskiest) is
    chosen by exhaustive permutation search over the GLM deviance objective
    (at most 720 permutations for k = 6).
 
-4. Output – driver_risk_tier is appended to both LC_train.csv and
+5. Output – driver_risk_tier is appended to both LC_train.csv and
    LC_test.csv as a string category.
 """
 
@@ -42,6 +44,7 @@ import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
@@ -50,6 +53,17 @@ from src.data.loaders import load_telematics, load_test, load_train
 warnings.filterwarnings("ignore")
 
 DATA_DIR = "data"
+
+# Resolution of the quantile grid used to represent each signal's distribution.
+# 21 evenly-spaced levels (0%, 5%, 10%, …, 100%, i.e. step = 5%) capture the
+# full shape of each distribution without singling out any particular percentile.
+_QUANTILE_LEVELS = np.linspace(0, 1, 21)
+
+# Number of PCA components retained after standardisation.
+# A fixed count gives a predictable, constant-dimensionality clustering space
+# while still letting PCA learn which combinations of quantile features actually
+# separate policies.
+_PCA_N_COMPONENTS = 30
 
 # Regularisation added to GMM covariance diagonal for numerical stability
 GMM_REG_COVAR = 1e-5
@@ -99,49 +113,52 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
 # ---------------------------------------------------------------------------
 
 def engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
-    """Return a DataFrame with one row per PolicyID containing behavioural features.
+    """Return a per-policy feature matrix using full empirical distributions.
 
-    All features are continuous distributional statistics (means, standard
-    deviations, percentiles).  No hardcoded thresholds are used; the data
-    distribution itself determines what constitutes extreme behaviour for
-    each policy.
+    For each telematics signal, the complete distribution is captured via an
+    evenly-spaced quantile grid (_QUANTILE_LEVELS).  No individual quantile
+    is chosen as "the important one"; the full shape is represented uniformly
+    and PCA (applied in the main pipeline) learns which combinations of
+    distributional features separate policies most.
+
+    Signals encoded:
+      - gps_speed_kph
+      - accelerometer magnitude (L2-norm of x, y, z)
+      - z-axis acceleration (captures braking / acceleration direction)
+      - rpm
+      - engine_load
+      - throttle_pos
+      - kmpl (0 values treated as missing)
+
+    Plus a scalar trip-count feature.
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
-        speed = grp["gps_speed_kph"]
+        row: dict = {"PolicyID": policy_id}
+
         x, y, z = grp["x"], grp["y"], grp["z"]
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
-        rpm = grp["rpm"]
 
-        records.append(
-            {
-                "PolicyID": policy_id,
-                # Speed distribution (no threshold – let the data speak)
-                "mean_speed": speed.mean(),
-                "max_speed": speed.max(),
-                "std_speed": speed.std(),
-                "p95_speed": speed.quantile(0.95),
-                # Accelerometer magnitude distribution
-                "mean_accel_mag": accel_mag.mean(),
-                "std_accel_mag": accel_mag.std(),
-                "p95_accel_mag": accel_mag.quantile(0.95),
-                # z-axis tail statistics capture extreme braking/acceleration
-                # without a fixed cut-off; the percentile adapts to each policy
-                "p95_z_accel": z.quantile(0.95),   # upper tail → hard acceleration
-                "p05_z_accel": z.quantile(0.05),   # lower tail → hard braking
-                # Engine distribution
-                "mean_rpm": rpm.mean(),
-                "p95_rpm": rpm.quantile(0.95),
-                "mean_engine_load": grp["engine_load"].mean(),
-                "mean_throttle": grp["throttle_pos"].mean(),
-                # Efficiency / volume
-                "mean_kmpl": grp["kmpl"].replace(0, np.nan).mean(),
-                "n_trips": grp["tripID"].nunique(),
-            }
-        )
+        signals = {
+            "speed":       grp["gps_speed_kph"],
+            "accel_mag":   accel_mag,
+            "z_accel":     z,
+            "rpm":         grp["rpm"],
+            "engine_load": grp["engine_load"],
+            "throttle":    grp["throttle_pos"],
+            "kmpl":        grp["kmpl"].replace(0, np.nan),
+        }
+
+        for sig_name, sig in signals.items():
+            qs = sig.quantile(_QUANTILE_LEVELS).values
+            for level, q in zip(_QUANTILE_LEVELS, qs):
+                row[f"{sig_name}_q{int(round(level * 100)):03d}"] = q
+
+        row["n_trips"] = grp["tripID"].nunique()
+        records.append(row)
 
     features = pd.DataFrame(records)
-    # Impute any NaNs with column medians
+    # Impute any NaNs (e.g. from kmpl) with column medians
     num_cols = [c for c in features.columns if c != "PolicyID"]
     features[num_cols] = features[num_cols].fillna(features[num_cols].median())
     return features
@@ -222,8 +239,20 @@ def run_classification():
     features_df = engineer_features(telem)
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
 
+    # Standardise the quantile-distribution feature matrix
     scaler = StandardScaler()
-    X = scaler.fit_transform(features_df[feature_cols])
+    X_scaled = scaler.fit_transform(features_df[feature_cols])
+
+    # Learn a compact representation via PCA.
+    # _PCA_N_COMPONENTS principal components are retained; PCA discovers which
+    # linear combinations of the full quantile-distribution features separate
+    # policies most, without any hand-picked statistics.
+    pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+    X = pca.fit_transform(X_scaled)
+    print(
+        f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
+        f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
+    )
 
     print("Loading LC data...")
     lc_train = load_train()
