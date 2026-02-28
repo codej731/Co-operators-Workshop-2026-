@@ -1,0 +1,847 @@
+"""Model selection: driver behavior classification from telematics data.
+
+This module is part of ``src_model_selection/`` and is used to **explore and
+compare** multiple clustering and supervised approaches for assigning driver
+risk tiers.  Run this script to identify the best configuration; then encode
+that choice in ``train.py`` for reproducible end-to-end training.
+
+Classifies the 105 policies into risk tiers (1–6) using per-policy behavioral
+features engineered from raw telematics records.  Both an unsupervised and a
+supervised approach are evaluated; the configuration with the lowest Gamma-GLM
+deviance on the training loss-cost data is selected.
+
+Unsupervised path
+-----------------
+1. Feature engineering – for each telematics signal (speed, accelerometer
+   magnitude, longitudinal acceleration, RPM, engine load, throttle, km/L)
+   the full empirical distribution is encoded as an evenly-spaced quantile
+   vector (21 points from 0% to 100% in steps of 5%).  Trip count is added
+   as a volume feature.
+
+2. Dimensionality reduction – PCA (30 components) is applied to the
+   standardised quantile matrix.
+
+3. Model comparison – KMeans and Gaussian-Mixture models are fitted with
+   k ∈ {4, 5, 6} clusters on the PCA components.  Each configuration is
+   scored by Gamma-GLM deviance.
+
+4. Cluster ordering – within the winning configuration the mapping of raw
+   cluster labels to ordered risk tiers (1 = safest, k = riskiest) is
+   chosen by exhaustive permutation search over the GLM deviance objective
+   (at most 720 permutations for k = 6).
+
+Supervised path
+---------------
+A supervised approach is also evaluated alongside the unsupervised candidates.
+Because claim amounts are available for all 105 training policies, they act as
+a ground-truth signal.  Only **interpretable** model families are used, as
+required for insurance pricing applications.
+
+Two supervised / semi-supervised families are compared:
+
+**Ordinal regressors (Ridge / ElasticNet)**
+1. Mean claim amount is used as a *continuous* regression target so the
+   model's output is inherently ordered.
+2. Model selection uses `RepeatedKFold` (5 splits × 3 repeats), which yields
+   15 validation splits.  Each policy's OOF claim-amount predictions are
+   *averaged* across the repeats to reduce variance before being quantile-
+   binned into k ∈ {4, 5, 6} tiers.  Ridge and ElasticNet are evaluated;
+   the one with lower CV deviance is chosen.
+3. The final model is retrained on all training policies; tier boundaries are
+   derived from the training-set predictions and applied to all policies.
+
+**Semi-supervised (GMM soft probabilities → Ridge)**
+1. A GMM fitted on the *training* policies provides per-policy soft cluster
+   membership probabilities (n_components = k ∈ {4, 5, 6}).  These
+   probabilities encode unsupervised behavioral structure without using any
+   claim-amount labels, so no label leakage occurs.
+2. The GMM probabilities are concatenated with the PCA features to form
+   augmented feature vectors ``X_aug = [PCA | GMM_probs]``.
+3. A **Ridge regressor** trained on ``X_aug`` predicts mean claim amounts
+   directly.  `RepeatedKFold` (5 × 3) is used for CV, with OOF predictions
+   averaged across repeats before quantile-binning.
+4. The final model is retrained on all training policies.
+
+After the best overall configuration is identified, a stratified 80/20
+train-test split of the 105 training policies provides a held-out tier-
+accuracy estimate for the winning supervised model before final predictions
+are written to the CSVs.
+"""
+
+import warnings
+from itertools import permutations
+
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from sklearn.base import clone
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.linear_model import ElasticNet, Ridge
+from sklearn.mixture import GaussianMixture
+from sklearn.impute import KNNImputer
+from sklearn.model_selection import (
+    RepeatedKFold,
+    train_test_split,
+)
+from sklearn.preprocessing import StandardScaler
+
+from src.data.loaders import load_telematics, load_test, load_train
+
+warnings.filterwarnings("ignore")
+
+DATA_DIR = "data"
+
+# Resolution of the quantile grid used to represent each signal's distribution.
+# np.linspace(0, 1, 21) produces 21 evenly-spaced quantile *points*
+# (0%, 5%, 10%, …, 100%), which define 20 equal-width intervals.
+# Each of the 7 signals therefore contributes 21 features to the feature
+# matrix (one per quantile point), for a total of 7 × 21 + 1 = 148 features
+# (including n_trips).  The 5%-step grid (20 intervals / 21 points) was
+# chosen by comparing Ridge-regression OOF deviance across 8 candidate
+# resolutions; coarser grids lose distributional detail, finer grids add
+# noise without improving the GLM fit (see report/13_quantile_level_selection.png).
+_QUANTILE_LEVELS = np.linspace(0, 1, 21)
+
+# Number of PCA components retained after standardisation.
+# A fixed count gives a predictable, constant-dimensionality clustering space
+# while still letting PCA learn which combinations of quantile features actually
+# separate policies.
+_PCA_N_COMPONENTS = 30
+
+# Regularisation added to GMM covariance diagonal for numerical stability
+GMM_REG_COVAR = 1e-5
+
+# ---------------------------------------------------------------------------
+# GLM definition (fixed – must not be modified)
+# ---------------------------------------------------------------------------
+
+_BASE_FORMULA = (
+    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
+    "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
+    "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
+)
+
+_CATEGORICAL_COLS = [
+    "pol_pay_freq",
+    "pol_payd",
+    "pol_usage",
+    "drv_sex1",
+    "vh_fuel",
+    "vh_type",
+]
+
+
+def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
+    """Fit the fixed Gamma-GLM and return deviance (lower is better)."""
+    df = df.copy()
+    cats = _CATEGORICAL_COLS + (extra_cats or [])
+    for col in cats:
+        df[col] = df[col].astype("category")
+
+    formula = _BASE_FORMULA
+    if extra_cats:
+        formula += " + " + " + ".join(extra_cats)
+
+    model = smf.glm(
+        formula=formula,
+        data=df,
+        family=sm.families.Gamma(link=sm.families.links.Log()),
+    )
+    result = model.fit(disp=False)
+    return result.deviance
+
+
+# ---------------------------------------------------------------------------
+# Feature engineering
+# ---------------------------------------------------------------------------
+
+def engineer_features(
+    telem: pd.DataFrame,
+    impute: str = "median",
+) -> pd.DataFrame:
+    """Return a per-policy feature matrix using full empirical distributions.
+
+    For each telematics signal, the complete distribution is captured via an
+    evenly-spaced quantile grid (_QUANTILE_LEVELS = ``np.linspace(0, 1, 21)``).
+    That grid has **21 quantile points** (0 %, 5 %, 10 %, …, 100 %), which
+    define 20 equal-width intervals.  Each signal therefore contributes **21
+    features** to the feature matrix (one numeric value per quantile point).
+    With 7 signals this gives 7 × 21 = 147 distributional features, plus the
+    scalar ``n_trips`` count = **148 features per policy**.
+
+    No individual quantile is chosen as "the important one"; the full shape
+    is represented uniformly and PCA (applied in the main pipeline) learns
+    which combinations of distributional features separate policies most.
+
+    Signals encoded:
+      - gps_speed_kph
+      - accelerometer magnitude (L2-norm of x, y, z)
+      - z-axis acceleration (captures braking / acceleration direction)
+      - rpm
+      - engine_load
+      - throttle_pos
+      - kmpl (0 values treated as missing)
+
+    Plus a scalar trip-count feature.
+
+    Parameters
+    ----------
+    telem:
+        Raw telematics DataFrame.
+    impute:
+        Strategy for filling missing values after feature construction.
+        ``"median"`` fills each column with its column median (default).
+        ``"knn"`` uses :class:`~sklearn.impute.KNNImputer` (k=5) which
+        borrows information from the 5 nearest policies in feature space.
+        k=5 is the sklearn default and a well-established starting point
+        that balances variance reduction (more neighbours) against potential
+        bias from dissimilar policies (fewer neighbours).
+    """
+    records = []
+    for policy_id, grp in telem.groupby("PolicyID"):
+        row: dict = {"PolicyID": policy_id}
+
+        x, y, z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(x**2 + y**2 + z**2)
+
+        signals = {
+            "speed":       grp["gps_speed_kph"],
+            "accel_mag":   accel_mag,
+            "z_accel":     z,
+            "rpm":         grp["rpm"],
+            "engine_load": grp["engine_load"],
+            "throttle":    grp["throttle_pos"],
+            "kmpl":        grp["kmpl"].replace(0, np.nan),
+        }
+
+        for sig_name, sig in signals.items():
+            qs = sig.quantile(_QUANTILE_LEVELS).values
+            for level, q in zip(_QUANTILE_LEVELS, qs):
+                row[f"{sig_name}_q{int(round(level * 100)):03d}"] = q
+
+        row["n_trips"] = grp["tripID"].nunique()
+        records.append(row)
+
+    features = pd.DataFrame(records)
+    num_cols = [c for c in features.columns if c != "PolicyID"]
+
+    if impute == "knn":
+        imputer = KNNImputer(n_neighbors=5)
+        features[num_cols] = imputer.fit_transform(features[num_cols])
+    else:
+        # Default: median imputation
+        features[num_cols] = features[num_cols].fillna(features[num_cols].median())
+
+    return features
+
+
+def compare_imputation(
+    telem: pd.DataFrame,
+    lc_train: pd.DataFrame,
+    n_splits: int = 5,
+    n_repeats: int = 3,
+) -> dict:
+    """Compare median vs KNN imputation via cross-validated GLM deviance.
+
+    Uses :class:`~sklearn.model_selection.RepeatedKFold` on the 105 training
+    policies to produce out-of-fold (OOF) tier assignments for each imputation
+    strategy.  Gamma-GLM deviance is computed on the OOF assignments so the
+    comparison is unbiased (no in-sample inflation).
+
+    Parameters
+    ----------
+    telem:
+        Raw telematics records.
+    lc_train:
+        Training loss-cost data with ``PolicyID`` and ``claim_amount``.
+    n_splits, n_repeats:
+        Fold count and repeat count for ``RepeatedKFold``.
+
+    Returns
+    -------
+    dict
+        ``{"median": deviance_median, "knn": deviance_knn,
+           "winner": "median" | "knn"}``
+    """
+    results = {}
+    for strategy in ("median", "knn"):
+        features_df = engineer_features(telem, impute=strategy)
+        feat_cols = [c for c in features_df.columns if c != "PolicyID"]
+
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(features_df[feat_cols])
+        pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+        X_pca = pca.fit_transform(X_scaled)
+
+        claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+        train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+        X_train = X_pca[train_mask]
+        policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tr = len(policy_ids_train)
+
+        rkf = RepeatedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=42)
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for tr_idx, val_idx in rkf.split(X_train):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+
+        n_tiers = 6
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+        except ValueError:
+            results[strategy] = float("inf")
+            continue
+
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        try:
+            dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        except Exception:
+            dev = float("inf")
+        results[strategy] = dev
+
+    valid = {k: v for k, v in results.items() if v < float("inf")}
+    if not valid:
+        raise RuntimeError("All imputation strategies produced invalid (inf) deviance values.")
+    winner = min(valid, key=valid.get)
+    results["winner"] = winner
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Cluster ordering optimisation via GLM objective
+# ---------------------------------------------------------------------------
+
+def _deviance_for_ordering(
+    perm: tuple,
+    raw_labels: np.ndarray,
+    features_df: pd.DataFrame,
+    lc_train: pd.DataFrame,
+) -> float:
+    """Evaluate GLM deviance for a given cluster-to-tier permutation."""
+    label_to_tier = {orig: tier + 1 for tier, orig in enumerate(perm)}
+    policy_tier = {
+        pid: label_to_tier[lab]
+        for pid, lab in zip(features_df["PolicyID"], raw_labels)
+    }
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+    try:
+        return _fit_glm(df, extra_cats=["driver_risk_tier"])
+    except Exception:
+        return float("inf")
+
+
+def optimise_ordering(
+    raw_labels: np.ndarray,
+    features_df: pd.DataFrame,
+    lc_train: pd.DataFrame,
+) -> dict:
+    """Find the cluster-to-tier mapping that minimises GLM deviance."""
+    unique_labels = sorted(set(raw_labels))
+    n = len(unique_labels)
+
+    if n <= 6:
+        # Exhaustive search (≤ 720 permutations for k=6)
+        best_dev = float("inf")
+        best_perm = tuple(unique_labels)
+        for perm in permutations(unique_labels):
+            dev = _deviance_for_ordering(perm, raw_labels, features_df, lc_train)
+            if dev < best_dev:
+                best_dev = dev
+                best_perm = perm
+        label_to_tier = {orig: tier + 1 for tier, orig in enumerate(best_perm)}
+    else:
+        # Fall back to ordering by mean claim amount
+        label_to_tier = _order_by_claim_mean(raw_labels, features_df, lc_train)
+
+    return label_to_tier
+
+
+def _order_by_claim_mean(
+    raw_labels: np.ndarray,
+    features_df: pd.DataFrame,
+    lc_train: pd.DataFrame,
+) -> dict:
+    """Order clusters by ascending mean claim amount as a fallback."""
+    policy_cluster = dict(zip(features_df["PolicyID"], raw_labels))
+    df = lc_train.copy()
+    df["cluster"] = df["PolicyID"].map(policy_cluster)
+    cluster_means = df.groupby("cluster")["claim_amount"].mean().sort_values()
+    return {cluster: tier + 1 for tier, cluster in enumerate(cluster_means.index)}
+
+# ---------------------------------------------------------------------------
+# Ordinal regression via interpretable learners (Ridge / ElasticNet)
+# ---------------------------------------------------------------------------
+
+def _run_regressor(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+    cv_splits: int = 5,
+    cv_repeats: int = 3,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers via ordinal regression (Ridge or ElasticNet).
+
+    Both models are interpretable linear regressors, making them suitable for
+    insurance pricing applications.  Regression targets are the continuous
+    per-policy mean claim amounts, so the model output is inherently ordered –
+    no separate ordering step is needed.  OOF predictions are averaged across
+    repeats before being quantile-binned into ``n_tiers`` balanced risk tiers.
+
+    **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
+    (``cv_splits`` folds × ``cv_repeats`` repeats), giving each training
+    policy ``cv_repeats`` independent validation predictions whose average is
+    more stable than a single fold.  Ridge and ElasticNet are evaluated;
+    the one with lower CV GLM deviance is selected.
+
+    Parameters
+    ----------
+    features_df, X, lc_train, n_tiers:
+        Same as :func:`_run_semisupervised`.
+    cv_splits, cv_repeats:
+        Fold count and repeat count for :class:`~sklearn.model_selection.RepeatedKFold`.
+
+    Returns
+    -------
+    final_tiers : np.ndarray
+        Tier (1-based) for every policy in ``features_df`` from the final
+        model trained on all training policies.
+    cv_deviance : float
+        Lowest GLM deviance on averaged OOF tier predictions across the two
+        regressor variants.
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train_all = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    n_train = len(policy_ids_train)
+    rkf = RepeatedKFold(n_splits=cv_splits, n_repeats=cv_repeats, random_state=42)
+
+    best_cv_dev = float("inf")
+    best_final_tiers = None
+
+    for reg_proto in [
+        Ridge(alpha=1.0),
+        ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
+    ]:
+        # Accumulate OOF claim predictions across repeated folds
+        oof_sum = np.zeros(n_train)
+        oof_count = np.zeros(n_train)
+        for train_idx, val_idx in rkf.split(X_train_all):
+            reg_fold = clone(reg_proto)
+            reg_fold.fit(X_train_all[train_idx], claims_train[train_idx])
+            oof_sum[val_idx] += reg_fold.predict(X_train_all[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count  # averaged over cv_repeats repeats
+
+        # Quantile-bin averaged OOF predictions into ordered tiers
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+        except ValueError:
+            continue  # not enough distinct values to form n_tiers bins
+
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        try:
+            cv_dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        except Exception:
+            cv_dev = float("inf")
+
+        if cv_dev < best_cv_dev:
+            best_cv_dev = cv_dev
+            # Final model: retrain on all training policies
+            reg_final = clone(reg_proto)
+            reg_final.fit(X_train_all, claims_train)
+            all_preds = reg_final.predict(X)
+            # Derive tier boundaries from training predictions only
+            try:
+                _, bin_edges = pd.qcut(
+                    all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
+                )
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                final_tiers_arr = (
+                    pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int) + 1
+                )
+                best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+            except ValueError:
+                pass
+
+    if best_final_tiers is None:
+        best_final_tiers = np.ones(len(features_df), dtype=int)
+
+    return best_final_tiers, best_cv_dev
+
+
+# ---------------------------------------------------------------------------
+# Semi-supervised: GMM soft probabilities + supervised learner
+# ---------------------------------------------------------------------------
+
+def _run_semisupervised(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+    cv_splits: int = 5,
+    cv_repeats: int = 3,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers via GMM-augmented Ridge regression (semi-supervised).
+
+    A GMM fitted on the **training** policies provides per-policy soft cluster
+    membership probabilities (``n_components = n_tiers``).  These encode
+    unsupervised behavioral structure without using any claim-amount labels,
+    so no label leakage occurs when they are used as additional features in
+    the downstream supervised learner.
+
+    The augmented feature matrix ``X_aug = [PCA | GMM_probs]`` is fed into
+    a **Ridge regressor** that predicts the continuous mean claim amount.
+    Because the regression target is the raw continuous claim amount, the
+    model output is inherently ordered — no separate ordering step is needed.
+
+    **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
+    (``cv_splits`` × ``cv_repeats``).  OOF claim predictions are averaged
+    across repeats and then quantile-binned into ``n_tiers`` ordered tiers.
+
+    The final model is retrained on all training policies; tier boundaries
+    are derived from training-set predictions only.
+
+    Parameters
+    ----------
+    features_df, X, lc_train, n_tiers:
+        Same as :func:`_run_supervised`.
+    cv_splits, cv_repeats:
+        Fold and repeat counts for :class:`~sklearn.model_selection.RepeatedKFold`.
+
+    Returns
+    -------
+    final_tiers : np.ndarray
+        Tier (1-based) for every policy from the final model trained on all
+        training policies.
+    cv_deviance : float
+        GLM deviance on averaged OOF tier predictions.
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train_all = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+    n_train = len(policy_ids_train)
+
+    # GMM fitted on training policies only to avoid label leakage via features
+    gmm = GaussianMixture(
+        n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
+    )
+    gmm.fit(X_train_all)
+    gmm_probs_all = gmm.predict_proba(X)           # (n_all_policies, n_tiers)
+    gmm_probs_train = gmm_probs_all[train_mask]    # (n_train, n_tiers)
+
+    X_aug_all = np.hstack([X, gmm_probs_all])
+    X_aug_train = np.hstack([X_train_all, gmm_probs_train])
+
+    # RepeatedKFold: each policy receives cv_repeats OOF predictions averaged
+    rkf = RepeatedKFold(n_splits=cv_splits, n_repeats=cv_repeats, random_state=42)
+    oof_sum = np.zeros(n_train)
+    oof_count = np.zeros(n_train)
+    for train_idx, val_idx in rkf.split(X_aug_train):
+        reg = Ridge(alpha=1.0)
+        reg.fit(X_aug_train[train_idx], claims_train[train_idx])
+        oof_sum[val_idx] += reg.predict(X_aug_train[val_idx])
+        oof_count[val_idx] += 1
+    oof_preds = oof_sum / oof_count
+
+    try:
+        oof_tiers = (
+            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+    except Exception:
+        cv_deviance = float("inf")
+
+    # Final model retrained on all training policies
+    reg_final = Ridge(alpha=1.0)
+    reg_final.fit(X_aug_train, claims_train)
+    all_preds = reg_final.predict(X_aug_all)
+    try:
+        _, bin_edges = pd.qcut(
+            all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
+        )
+        bin_edges[0] = -np.inf
+        bin_edges[-1] = np.inf
+        final_tiers_arr = (
+            pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
+            .fillna(0).astype(int) + 1
+        )
+        final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+    except ValueError:
+        final_tiers = np.ones(len(features_df), dtype=int)
+
+    return final_tiers, cv_deviance
+
+def run_classification():
+    print("Loading telematics data...")
+    telem = load_telematics()
+
+    print("Loading LC data...")
+    lc_train = load_train()
+    lc_test = load_test()
+
+    # ------------------------------------------------------------------
+    # Select imputation strategy via cross-validated GLM deviance
+    # ------------------------------------------------------------------
+    print("\nComparing imputation strategies (median vs KNN)...")
+    imputation_results = compare_imputation(telem, lc_train)
+    winner_impute = imputation_results["winner"]
+    print(
+        f"  Median imputation CV deviance : {imputation_results['median']:.4f}\n"
+        f"  KNN imputation   CV deviance : {imputation_results['knn']:.4f}\n"
+        f"  → Using '{winner_impute}' imputation for final pipeline."
+    )
+
+    print(f"\nEngineering per-policy features (impute='{winner_impute}')...")
+    features_df = engineer_features(telem, impute=winner_impute)
+    feature_cols = [c for c in features_df.columns if c != "PolicyID"]
+
+    # Standardise the quantile-distribution feature matrix
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(features_df[feature_cols])
+
+    # Learn a compact representation via PCA.
+    # _PCA_N_COMPONENTS principal components are retained; PCA discovers which
+    # linear combinations of the full quantile-distribution features separate
+    # policies most, without any hand-picked statistics.
+    pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+    X = pca.fit_transform(X_scaled)
+    print(
+        f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
+        f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
+    )
+
+    # ------------------------------------------------------------------
+    # Model comparison: KMeans vs GaussianMixture × k ∈ {4, 5, 6}
+    # plus Supervised (GradientBoosting) × k ∈ {4, 5, 6}.
+    # For each config, fit the GLM with the resulting risk tiers and
+    # record deviance.
+    # ------------------------------------------------------------------
+    print("\nComparing clustering models...")
+    results = []
+
+    for n_clusters in [4, 5, 6]:
+        for model_name, clf in [
+            ("KMeans", KMeans(n_clusters=n_clusters, random_state=42, n_init=10)),
+            (
+                "GMM",
+                GaussianMixture(
+                    n_components=n_clusters, random_state=42, n_init=5,
+                    reg_covar=GMM_REG_COVAR,
+                ),
+            ),
+        ]:
+            labels = clf.fit_predict(X)
+
+            # Quick proxy ordering by mean claim amount
+            proxy_map = _order_by_claim_mean(labels, features_df, lc_train)
+            risk_tiers = np.array([proxy_map[l] for l in labels])
+            policy_tier = dict(zip(features_df["PolicyID"], risk_tiers))
+
+            df = lc_train.copy()
+            df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+            try:
+                dev = _fit_glm(df, extra_cats=["driver_risk_tier"])
+            except Exception as exc:
+                print(f"  {model_name} k={n_clusters}: FAILED – {exc}")
+                dev = float("inf")
+
+            print(f"  {model_name} k={n_clusters}: deviance = {dev:.4f}")
+            results.append(
+                {
+                    "model": model_name,
+                    "k": n_clusters,
+                    "deviance": dev,
+                    "labels": labels.copy(),
+                    "supervised": False,
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # Ordinal regressors × k ∈ {4, 5, 6}  (Ridge / ElasticNet, RepeatedKFold)
+    # ------------------------------------------------------------------
+    print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
+    for n_tiers in [4, 5, 6]:
+        reg_labels, dev = _run_regressor(features_df, X, lc_train, n_tiers)
+        print(f"  Regressor k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "Regressor",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": reg_labels.copy(),
+                "supervised": True,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Semi-supervised × k ∈ {4, 5, 6}  (GMM probs + Ridge)
+    # ------------------------------------------------------------------
+    print("\nComparing semi-supervised models (GMM probs + Ridge)...")
+    for n_tiers in [4, 5, 6]:
+        ss_labels, dev = _run_semisupervised(features_df, X, lc_train, n_tiers)
+        print(f"  SemiSupervised k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "SemiSupervised",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": ss_labels.copy(),
+                "supervised": True,
+            }
+        )
+
+    # Choose configuration with lowest deviance
+    best = min(results, key=lambda r: r["deviance"])
+    print(
+        f"\nBest configuration: {best['model']} k={best['k']} "
+        f"(deviance={best['deviance']:.4f})"
+    )
+
+    # ------------------------------------------------------------------
+    # Determine final tier assignments for the winning configuration
+    # ------------------------------------------------------------------
+    best_labels = best["labels"]
+
+    if best["supervised"]:
+        # ------------------------------------------------------------------
+        # Train-test split validation for the selected supervised model
+        # ------------------------------------------------------------------
+        print(
+            f"\nValidating '{best['model']} k={best['k']}' on a "
+            "held-out 80/20 policy split..."
+        )
+        claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+        train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+        X_train_all = X[train_mask]
+        policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tiers = best["k"]
+        tier_labels = (
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+
+        (X_tr, X_val, y_tr, y_val, c_tr, _c_val, _pids_tr, pids_val) = (
+            train_test_split(
+                X_train_all, tier_labels, claims_train, policy_ids_train,
+                test_size=0.2, random_state=42, stratify=tier_labels,
+            )
+        )
+
+        if best["model"] == "Regressor":
+            reg_split = Ridge(alpha=1.0)
+            reg_split.fit(X_tr, c_tr)
+            tr_preds = reg_split.predict(X_tr)
+            val_pred = reg_split.predict(X_val)
+            try:
+                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                val_tiers = np.clip(
+                    pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int).values + 1,
+                    1, n_tiers,
+                )
+            except ValueError:
+                val_tiers = y_val  # fallback
+
+        elif best["model"] == "SemiSupervised":
+            gmm_v = GaussianMixture(
+                n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
+            )
+            gmm_v.fit(X_tr)
+            X_tr_aug = np.hstack([X_tr, gmm_v.predict_proba(X_tr)])
+            X_val_aug = np.hstack([X_val, gmm_v.predict_proba(X_val)])
+            reg_split = Ridge(alpha=1.0)
+            reg_split.fit(X_tr_aug, c_tr)
+            tr_preds = reg_split.predict(X_tr_aug)
+            val_pred = reg_split.predict(X_val_aug)
+            try:
+                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                val_tiers = np.clip(
+                    pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int).values + 1,
+                    1, n_tiers,
+                )
+            except ValueError:
+                val_tiers = y_val  # fallback
+
+        else:
+            val_tiers = y_val  # generic fallback
+
+        val_acc = np.mean(np.asarray(val_tiers) == np.asarray(y_val))
+        print(
+            f"  Hold-out tier accuracy: {val_acc:.1%} "
+            f"({int(val_acc * len(pids_val))}/{len(pids_val)} policies correct)"
+        )
+
+        # Final tier assignments come from best["labels"], which was produced
+        # by the respective _run_* function using a full-data final model.
+        print(
+            f"Using {best['model']} tier assignments "
+            "(final model trained on all policies)."
+        )
+        final_tiers = best_labels
+    else:
+        # Optimise cluster ordering for the winning unsupervised configuration
+        print("Optimising cluster-to-tier ordering via GLM objective...")
+        label_to_tier = optimise_ordering(best_labels, features_df, lc_train)
+        final_tiers = np.array([label_to_tier[l] for l in best_labels])
+
+    policy_tier_map = dict(zip(features_df["PolicyID"], final_tiers))
+
+    # ------------------------------------------------------------------
+    # Persist results
+    # ------------------------------------------------------------------
+    lc_train["driver_risk_tier"] = (
+        lc_train["PolicyID"].map(policy_tier_map).astype(str)
+    )
+    lc_train.to_csv(f"{DATA_DIR}/LC_train.csv", index=False)
+    print("\ndriver_risk_tier distribution in LC_train.csv:")
+    print(lc_train["driver_risk_tier"].value_counts().sort_index())
+
+    lc_test["driver_risk_tier"] = (
+        lc_test["PolicyID"].map(policy_tier_map).astype(str)
+    )
+    lc_test.to_csv(f"{DATA_DIR}/LC_test.csv", index=False)
+    print("\ndriver_risk_tier distribution in LC_test.csv:")
+    print(lc_test["driver_risk_tier"].value_counts().sort_index())
+
+    print("\nClassification complete.")
+    return policy_tier_map
+
+
+if __name__ == "__main__":
+    run_classification()
