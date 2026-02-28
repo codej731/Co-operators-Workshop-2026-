@@ -57,6 +57,8 @@ DATA_DIR = "data"
 # Resolution of the quantile grid used to represent each signal's distribution.
 # 21 evenly-spaced levels (0%, 5%, 10%, …, 100%, i.e. step = 5%) capture the
 # full shape of each distribution without singling out any particular percentile.
+# Finer grids were tested and increased deviance (2%-step → 33.69, 1%-step →
+# 33.79 vs 33.63 here), so the 5% grid is kept (see PR discussion for details).
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 
 # Number of PCA components retained after standardisation.
