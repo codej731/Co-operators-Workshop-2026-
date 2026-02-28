@@ -25,6 +25,8 @@ Figures produced
 07_glm_coefficients.png          – forest plot of risk-tier dummy coefficients
 08_deviance_improvement.png      – baseline vs. final model deviance comparison
 09_predicted_vs_actual.png       – predicted vs. actual claim amounts (both models)
+10_tier_driving_profiles_radar.png – radar chart of median signal values per tier
+11_tier_signal_distributions.png   – box plots of each key signal broken down by tier
 """
 
 import os
@@ -591,8 +593,179 @@ def fig_predicted_vs_actual(lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Helper: per-policy signal summaries joined with risk tier
 # ---------------------------------------------------------------------------
+
+def build_per_policy_signals(telem, lc_train):
+    """Return a per-policy DataFrame with median signal values and risk tier.
+
+    Signals computed
+    ----------------
+    speed_median       – median GPS speed (km/h)
+    accel_mag_median   – median accelerometer magnitude (overall g-force)
+    z_accel_p95        – 95th-percentile z-axis accel (aggressive braking/acceleration proxy)
+    rpm_median         – median engine RPM
+    engine_load_median – median engine load (%)
+    throttle_median    – median throttle position (%)
+    kmpl_median        – median fuel efficiency (km/L); 0 replaced with NaN
+
+    The z_accel_p95 column intentionally captures the *tail* of the
+    z-acceleration distribution rather than its median, because extreme events
+    (hard braking, rapid acceleration) distinguish risky drivers even when their
+    typical driving is similar to safer peers.
+    """
+    records = []
+    for policy_id, grp in telem.groupby("PolicyID"):
+        accel_x, accel_y, accel_z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(accel_x**2 + accel_y**2 + accel_z**2)
+        kmpl = grp["kmpl"].replace(0, np.nan)
+        records.append({
+            "PolicyID":        policy_id,
+            "speed_median":    grp["gps_speed_kph"].median(),
+            "accel_mag_median": accel_mag.median(),
+            "z_accel_p95":     accel_z.quantile(0.95),
+            "rpm_median":      grp["rpm"].median(),
+            "engine_load_median": grp["engine_load"].median(),
+            "throttle_median": grp["throttle_pos"].median(),
+            "kmpl_median":     kmpl.median(),
+        })
+    sig_df = pd.DataFrame(records)
+
+    # Join tier from lc_train (one tier per policy)
+    tier_map = (
+        lc_train[["PolicyID", "driver_risk_tier"]]
+        .drop_duplicates("PolicyID")
+    )
+    sig_df = sig_df.merge(tier_map, on="PolicyID", how="left")
+    sig_df["driver_risk_tier"] = sig_df["driver_risk_tier"].astype(str)
+    return sig_df
+
+
+# ---------------------------------------------------------------------------
+# Figure 10 – Driving profile radar chart
+# ---------------------------------------------------------------------------
+
+_SIGNAL_LABELS = {
+    "speed_median":        "Median\nSpeed",
+    "accel_mag_median":    "Median\nAccel Mag",
+    "z_accel_p95":         "Harsh Accel\n(z p95)",
+    "rpm_median":          "Median\nRPM",
+    "engine_load_median":  "Engine\nLoad",
+    "throttle_median":     "Throttle\nPosition",
+    "kmpl_median":         "Fuel\nEfficiency",
+}
+
+
+def fig_tier_driving_profiles_radar(sig_df):
+    """Radar chart of median signal values per tier, normalised to [0, 1]."""
+    signal_cols = list(_SIGNAL_LABELS.keys())
+    tiers = sorted(sig_df["driver_risk_tier"].dropna().unique())
+
+    # Tier medians then normalise each axis to [0, 1]
+    medians = sig_df.groupby("driver_risk_tier")[signal_cols].median()
+    col_min = medians.min()
+    col_range = medians.max() - col_min
+    # Avoid division by zero for constant columns (value stays at 0 after norm).
+    col_range = col_range.replace(0, 1)
+    normed = (medians - col_min) / col_range
+
+    n_vars = len(signal_cols)
+    angles = np.linspace(0, 2 * np.pi, n_vars, endpoint=False).tolist()
+    angles += angles[:1]   # close the polygon
+
+    fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(polar=True))
+
+    for tier in tiers:
+        if tier not in normed.index:
+            continue
+        values = normed.loc[tier, signal_cols].tolist()
+        values += values[:1]
+        color = TIER_COLORS.get(tier, "#cccccc")
+        ax.plot(angles, values, linewidth=2, linestyle="solid",
+                label=f"Tier {tier}", color=color)
+        ax.fill(angles, values, alpha=0.12, color=color)
+
+    ax.set_theta_offset(np.pi / 2)
+    ax.set_theta_direction(-1)
+    ax.set_thetagrids(
+        np.degrees(angles[:-1]),
+        [_SIGNAL_LABELS[c] for c in signal_cols],
+        fontsize=9,
+    )
+    ax.set_ylim(0, 1)
+    ax.set_yticks([0.25, 0.5, 0.75, 1.0])
+    ax.set_yticklabels(["25%", "50%", "75%", "100%"], fontsize=7, color="#666666")
+    ax.yaxis.set_tick_params(labelsize=7)
+
+    ax.set_title(
+        "Driving Profile by Risk Tier\n"
+        "(normalised medians; higher = more extreme relative to all tiers)",
+        fontsize=11, fontweight="bold", pad=20,
+    )
+    ax.legend(
+        loc="upper right", bbox_to_anchor=(1.35, 1.15),
+        fontsize=9, title="Risk Tier", title_fontsize=9,
+    )
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "10_tier_driving_profiles_radar.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 11 – Per-signal distributions by tier
+# ---------------------------------------------------------------------------
+
+def fig_tier_signal_distributions(sig_df):
+    """2×4 grid of box plots showing each key signal's distribution by tier."""
+    signal_cols = list(_SIGNAL_LABELS.keys())
+    tiers = sorted(sig_df["driver_risk_tier"].dropna().unique())
+    n_signals = len(signal_cols)
+    n_cols = 4
+    n_rows = (n_signals + n_cols - 1) // n_cols   # ceiling division
+
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(14, 6))
+    axes_flat = axes.flatten()
+
+    for i, (col, label) in enumerate(zip(signal_cols, _SIGNAL_LABELS.values())):
+        ax = axes_flat[i]
+        data_by_tier = [
+            sig_df.loc[sig_df["driver_risk_tier"] == t, col].dropna().values
+            for t in tiers
+        ]
+        bp = ax.boxplot(
+            data_by_tier,
+            patch_artist=True,
+            medianprops=dict(color="#555555", linewidth=1.6),
+            whiskerprops=dict(linewidth=1.0),
+            capprops=dict(linewidth=1.0),
+            flierprops=dict(marker="o", markersize=2, alpha=0.4),
+            widths=0.55,
+        )
+        for patch, tier in zip(bp["boxes"], tiers):
+            patch.set_facecolor(TIER_COLORS.get(tier, "#cccccc"))
+
+        ax.set_xticklabels([f"T{t}" for t in tiers], fontsize=8)
+        ax.set_title(label.replace("\n", " "), fontsize=9)
+        ax.tick_params(axis="y", labelsize=8)
+
+    # Hide unused axes
+    for j in range(n_signals, len(axes_flat)):
+        axes_flat[j].set_visible(False)
+
+    fig.suptitle(
+        "Key Telematics Signal Distributions by Driver Risk Tier",
+        fontsize=12, fontweight="bold",
+    )
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "11_tier_signal_distributions.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
 
 def main():
     print("Loading data...")
@@ -601,6 +774,9 @@ def main():
 
     print("Building PCA space...")
     features_df, X_pca, pca, _ = build_pca_space(telem, lc_train)
+
+    print("Building per-policy signal summaries...")
+    sig_df = build_per_policy_signals(telem, lc_train)
 
     print("Generating figures...")
 
@@ -613,6 +789,8 @@ def main():
     result_new = fig_glm_coefficients(lc_train)
     fig_deviance_improvement(baseline_dev, result_new.deviance)
     fig_predicted_vs_actual(lc_train)
+    fig_tier_driving_profiles_radar(sig_df)
+    fig_tier_signal_distributions(sig_df)
 
     print(f"\nAll figures saved to {REPORT_DIR}/")
 
