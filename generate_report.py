@@ -180,68 +180,48 @@ def build_pca_space(telem, lc_train):
 # ---------------------------------------------------------------------------
 
 def fig_pipeline_overview():
-    fig, ax = plt.subplots(figsize=(FIGSIZE[0], 8))
-    ax.set_xlim(0, 10)
-    ax.set_ylim(0, 10.5)
-    ax.axis("off")
-
     steps = [
-        ("1  Telematics signals\n(speed, accel, RPM, …)",
-         "7 signals × 21 quantile points\n(20 intervals, step 5 %)\n→ 148 features/policy"),
-        ("2  Standardisation +\nPCA (30 components)",
-         "98.6% variance retained;\nPCA learns distributional\nstructure from data"),
-        ("3  Clustering\n(KMeans / GMM, k∈{4,5,6})",
-         "6 configurations;\neach scored by\nGamma-GLM deviance"),
-        ("4  Winner: GMM k=6\n(deviance 33.63)",
-         "Best configuration\nchosen automatically"),
-        ("5  Tier ordering\n(permutation search)",
-         "Exhaustive search (≤720\npermutations) maps\nclusters → tiers 1–6"),
+        "1  Telematics Signals\n(speed, accel, RPM, …)",
+        "2  Standardisation + PCA\n(30 components)",
+        "3  Clustering\n(KMeans / GMM, k ∈ {4, 5, 6})",
+        "4  Best Configuration Selected",
+        "5  Tier Assignments Written",
     ]
 
-    box_width, box_height = 3.2, 1.4
-    x_left, x_right = 0.5, 5.8
+    box_width, box_height = 5.5, 1.2
+    cx = FIGSIZE[0] / 2
     n_steps = len(steps)
-    y_top, y_bottom = 8.8, 1.2
+    y_top, y_bottom = 8.0, 1.5
     step_gap = (y_top - y_bottom) / (n_steps - 1)
     y_positions = [y_top - i * step_gap for i in range(n_steps)]
     palette = sns.color_palette("pastel")
 
-    for i, ((title, detail), y) in enumerate(zip(steps, y_positions)):
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    ax.set_xlim(0, FIGSIZE[0])
+    ax.set_ylim(0, FIGSIZE[0] - 1)
+    ax.axis("off")
+
+    for i, (title, y) in enumerate(zip(steps, y_positions)):
         color = palette[i % len(palette)]
-        rect_l = mpatches.FancyBboxPatch(
-            (x_left, y - box_height / 2), box_width, box_height,
-            boxstyle="round,pad=0.1", linewidth=1.2,
+        rect = mpatches.FancyBboxPatch(
+            (cx - box_width / 2, y - box_height / 2), box_width, box_height,
+            boxstyle="round,pad=0.1", linewidth=1.4,
             edgecolor="#888888", facecolor=color,
         )
-        rect_r = mpatches.FancyBboxPatch(
-            (x_right, y - box_height / 2), box_width, box_height,
-            boxstyle="round,pad=0.1", linewidth=1.2,
-            edgecolor="#cccccc", facecolor="#f9f9f9",
-        )
-        ax.add_patch(rect_l)
-        ax.add_patch(rect_r)
-        ax.text(x_left + box_width / 2, y, title,
-                ha="center", va="center", fontsize=9, fontweight="bold")
-        ax.text(x_right + box_width / 2, y, detail,
-                ha="center", va="center", fontsize=8.5, color="#444444")
-
-        # Arrow between step boxes
-        ax.annotate("", xy=(x_right, y), xytext=(x_left + box_width, y),
-                    arrowprops=dict(arrowstyle="->", color="#555555", lw=1.2))
+        ax.add_patch(rect)
+        ax.text(cx, y, title, ha="center", va="center",
+                fontsize=11, fontweight="bold", multialignment="center")
 
         # Arrow down to next step
-        if i < len(steps) - 1:
+        if i < n_steps - 1:
             y_next = y_positions[i + 1]
             ax.annotate(
-                "", xy=(x_left + box_width / 2, y_next + box_height / 2),
-                xytext=(x_left + box_width / 2, y - box_height / 2),
-                arrowprops=dict(arrowstyle="->", color="#555555", lw=1.2),
+                "", xy=(cx, y_next + box_height / 2),
+                xytext=(cx, y - box_height / 2),
+                arrowprops=dict(arrowstyle="->", color="#555555", lw=1.5),
             )
 
-    ax.set_title(
-        "Telematics Driver Risk-Tier Classification – Pipeline Overview",
-        fontsize=12, fontweight="bold", pad=10,
-    )
+    ax.set_title("Pipeline Overview", fontsize=14, fontweight="bold", pad=12)
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "01_pipeline_overview.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
@@ -375,7 +355,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                            extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
-        model_deviances.append((f"GBClassifier\nk={n_tiers}\n(SKFold)", dev))
+        model_deviances.append((f"GBClassifier\nk={n_tiers}", dev))
 
     # ------------------------------------------------------------------
     # Ordinal regressors: Ridge + ElasticNet + GBRegressor (RepeatedKFold 5×3)
@@ -410,7 +390,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 dev = float("nan")
             if np.isnan(best_dev_reg) or (not np.isnan(dev) and dev < best_dev_reg):
                 best_dev_reg = dev
-        model_deviances.append((f"Regressor\nk={n_tiers}\n(RKFold)", best_dev_reg))
+        model_deviances.append((f"Regressor\nk={n_tiers}", best_dev_reg))
 
     # ------------------------------------------------------------------
     # Semi-supervised: GMM probs → Ridge (RepeatedKFold 5×3)
@@ -442,9 +422,9 @@ def fig_model_selection(features_df, X_pca, lc_train):
                            extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
-        model_deviances.append((f"GMM→Ridge\nk={n_tiers}\n(RKFold)", dev))
+        model_deviances.append((f"GMM→Ridge\nk={n_tiers}", dev))
 
-    labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
+    labels_x = ["Baseline"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
 
     # Colour groups for readability
@@ -477,11 +457,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                     f"{dev:.2f}", ha="center", va="bottom", fontsize=7)
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
-    ax.set_title(
-        "Model Selection – GLM Deviance by Configuration\n"
-        "(Unsupervised · GBClassifier SKFold · Regressor[Ridge/ElasticNet/GBRegressor] RKFold · GMM→Ridge RKFold)",
-        fontsize=12,
-    )
+    ax.set_title("Model Selection – GLM Deviance by Configuration", fontsize=13)
     ax.legend(fontsize=9)
     ax.set_ylim(bottom=min(valid_deviances) - 1)
 
@@ -492,7 +468,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         mpatches.Patch(color="#90ee90", label="GMM (unsupervised)"),
         mpatches.Patch(color="#c0c0c0", label="GBClassifier (StratifiedKFold)"),
         mpatches.Patch(color="#c9b8d8", label="Regressor (RepeatedKFold)"),
-        mpatches.Patch(color="#80cbc4", label="GMM→Ridge semi-supervised (RepeatedKFold)"),
+        mpatches.Patch(color="#80cbc4", label="GMM→Ridge semi-supervised"),
         mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner"),
     ]
     ax.legend(handles=legend_patches, fontsize=8, loc="upper right")
@@ -625,11 +601,7 @@ def fig_glm_coefficients(lc_train):
     ax.set_yticks(list(y_pos))
     ax.set_yticklabels(labels, fontsize=10)
     ax.set_xlabel("Log-scale Coefficient (Gamma-GLM)", fontsize=11)
-    ax.set_title(
-        "GLM Coefficients for Driver Risk Tier Dummies\n"
-        "(reference = Tier 1;  ● p < 0.05,  ○ not significant)",
-        fontsize=11,
-    )
+    ax.set_title("GLM Coefficients – Driver Risk Tier Dummies", fontsize=13)
 
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "07_glm_coefficients.png")
@@ -830,9 +802,8 @@ def fig_tier_driving_profiles_radar(sig_df):
     ax.yaxis.set_tick_params(labelsize=7)
 
     ax.set_title(
-        "Driving Profile by Risk Tier\n"
-        "(normalised medians; higher = more extreme relative to all tiers)",
-        fontsize=11, fontweight="bold", pad=20,
+        "Driving Profile by Risk Tier",
+        fontsize=13, fontweight="bold", pad=20,
     )
     ax.legend(
         loc="upper right", bbox_to_anchor=(1.35, 1.15),
@@ -940,11 +911,7 @@ def fig_quantile_encoding(telem):
                     fontweight="bold")
     ax_kde.set_xlabel("GPS Speed (km/h)", fontsize=11)
     ax_kde.set_ylabel("Density", fontsize=11)
-    ax_kde.set_title(
-        f"Raw Speed Distribution – Policy {sample_policy}\n"
-        "Vertical lines = 21 quantile points (20 equal intervals, step 5 %)",
-        fontsize=10,
-    )
+    ax_kde.set_title("Speed Distribution with Quantile Points", fontsize=11)
     ax_kde.legend(fontsize=9)
     ax_kde.xaxis.set_minor_locator(AutoMinorLocator())
 
@@ -956,13 +923,9 @@ def fig_quantile_encoding(telem):
     ]
     x_labels = [f"{int(round(l * 100))}%" for l in levels]
     bars = ax_feat.bar(x_labels, qs, color=bar_colors, edgecolor="#888888", width=0.7)
-    ax_feat.set_xlabel("Quantile Point (0% to 100%)", fontsize=11)
+    ax_feat.set_xlabel("Quantile Point", fontsize=11)
     ax_feat.set_ylabel("Speed value (km/h)", fontsize=11)
-    ax_feat.set_title(
-        "Resulting 21-element Feature Vector\n"
-        "(one bar per quantile point; 20 equal intervals between them)",
-        fontsize=10,
-    )
+    ax_feat.set_title("Resulting Feature Vector (21 Quantile Values)", fontsize=11)
     ax_feat.set_xticks(range(len(x_labels)))
     ax_feat.set_xticklabels(x_labels, rotation=60, fontsize=7)
     # Annotate bar heights for key percentiles
@@ -978,9 +941,8 @@ def fig_quantile_encoding(telem):
     ax_feat.legend(handles=[red_patch, gray_patch], fontsize=8)
 
     fig.suptitle(
-        "Quantile-Point Feature Encoding of a Telematics Signal\n"
-        "The full empirical distribution is summarised as 21 quantile values (Q0–Q100, 20 equal intervals of 5 %)",
-        fontsize=11, fontweight="bold",
+        "Quantile-Point Feature Encoding of a Telematics Signal",
+        fontsize=13, fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "12_quantile_encoding.png")
@@ -1095,7 +1057,7 @@ def fig_quantile_level_selection(telem, lc_train):
         deviances.append(dev)
 
     labels = [
-        f"{n_int}\nintervals\n({n_pt} pts)"
+        f"{n_int} intervals"
         for n_int, n_pt in candidates
     ]
 
@@ -1134,14 +1096,9 @@ def fig_quantile_level_selection(telem, lc_train):
     other_patch = mpatches.Patch(color=palette[0], label="Other resolutions")
     ax.legend(handles=[winner_patch, other_patch], fontsize=9)
 
-    ax.set_xlabel("Quantile-Grid Resolution (intervals / pts)", fontsize=11)
+    ax.set_xlabel("Quantile-Grid Resolution", fontsize=11)
     ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
-    ax.set_title(
-        "Quantile-Interval Selection – Ridge Regression OOF Deviance vs. Grid Resolution\n"
-        "(Ridge regression, RepeatedKFold 5×3 cross-validation;\n"
-        "'intervals' = equal-width steps, 'pts' = quantile points = features per signal)",
-        fontsize=11,
-    )
+    ax.set_title("Quantile-Interval Selection – OOF Deviance vs. Grid Resolution", fontsize=13)
     valid = [d for d in deviances if not np.isnan(d)]
     if valid:
         ax.set_ylim(bottom=min(valid) - 0.5)
@@ -1273,11 +1230,7 @@ def fig_imputation_comparison(telem, lc_train):
     ax.legend(handles=[winner_patch, other_patch], fontsize=9)
 
     ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
-    ax.set_title(
-        "Imputation Strategy Comparison\n"
-        "(RepeatedKFold 5×3, OOF tier assignments → Gamma-GLM deviance)",
-        fontsize=12,
-    )
+    ax.set_title("Imputation Strategy Comparison", fontsize=13)
     valid = [d for d in bar_deviances if not np.isnan(d)]
     if valid:
         ax.set_ylim(bottom=min(valid) - 0.5)
