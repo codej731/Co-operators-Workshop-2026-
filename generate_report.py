@@ -42,10 +42,10 @@ import statsmodels.formula.api as smf
 from sklearn.base import clone as _sklearn_clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold, StratifiedKFold
+from sklearn.model_selection import RepeatedKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -374,7 +374,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         model_deviances.append((f"GBClassifier\nk={n_tiers}\n(SKFold)", dev))
 
     # ------------------------------------------------------------------
-    # Ordinal regressors: Ridge + ElasticNet (RepeatedKFold 5×3)
+    # Ordinal regressors: Ridge + ElasticNet + GBRegressor (RepeatedKFold 5×3)
     # ------------------------------------------------------------------
     rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
     for n_tiers in [4, 5, 6]:
@@ -382,6 +382,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         for reg_proto in [
             Ridge(alpha=1.0),
             ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
+            GradientBoostingRegressor(n_estimators=100, random_state=42),
         ]:
             oof_sum = np.zeros(n_tr)
             oof_count = np.zeros(n_tr)
@@ -408,7 +409,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         model_deviances.append((f"Regressor\nk={n_tiers}\n(RKFold)", best_dev_reg))
 
     # ------------------------------------------------------------------
-    # Semi-supervised: GMM probs + Ridge (RepeatedKFold 5×3)
+    # Semi-supervised: GMM probs → Ridge (RepeatedKFold 5×3)
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
         gmm_fig = GaussianMixture(
@@ -437,7 +438,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                            extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
-        model_deviances.append((f"SemiSup\nk={n_tiers}\n(RKFold)", dev))
+        model_deviances.append((f"GMM→Ridge\nk={n_tiers}\n(RKFold)", dev))
 
     labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
@@ -474,7 +475,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
     ax.set_title(
         "Model Selection – GLM Deviance by Configuration\n"
-        "(Unsupervised · GBClassifier SKFold · Regressor RKFold · Semi-supervised RKFold)",
+        "(Unsupervised · GBClassifier SKFold · Regressor[Ridge/ElasticNet/GBRegressor] RKFold · GMM→Ridge RKFold)",
         fontsize=12,
     )
     ax.legend(fontsize=9)
@@ -487,7 +488,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         mpatches.Patch(color="#90ee90", label="GMM (unsupervised)"),
         mpatches.Patch(color="#c0c0c0", label="GBClassifier (StratifiedKFold)"),
         mpatches.Patch(color="#c9b8d8", label="Regressor (RepeatedKFold)"),
-        mpatches.Patch(color="#80cbc4", label="Semi-supervised (RepeatedKFold)"),
+        mpatches.Patch(color="#80cbc4", label="GMM→Ridge semi-supervised (RepeatedKFold)"),
         mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner"),
     ]
     ax.legend(handles=legend_patches, fontsize=8, loc="upper right")
