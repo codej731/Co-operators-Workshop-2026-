@@ -187,7 +187,7 @@ def fig_pipeline_overview():
 
     steps = [
         ("1  Telematics signals\n(speed, accel, RPM, …)",
-         "7 signals × 21 quantile\nlevels → 148 features/policy"),
+         "7 signals × 21 quantile points\n(20 intervals, step 5 %)\n→ 148 features/policy"),
         ("2  Standardisation +\nPCA (30 components)",
          "98.6% variance retained;\nPCA learns distributional\nstructure from data"),
         ("3  Clustering\n(KMeans / GMM, k∈{4,5,6})",
@@ -942,7 +942,7 @@ def fig_quantile_encoding(telem):
     ax_kde.set_ylabel("Density", fontsize=11)
     ax_kde.set_title(
         f"Raw Speed Distribution – Policy {sample_policy}\n"
-        "Vertical lines = 21 quantile levels (step 5 %)",
+        "Vertical lines = 21 quantile points (20 equal intervals, step 5 %)",
         fontsize=10,
     )
     ax_kde.legend(fontsize=9)
@@ -956,11 +956,11 @@ def fig_quantile_encoding(telem):
     ]
     x_labels = [f"{int(round(l * 100))}%" for l in levels]
     bars = ax_feat.bar(x_labels, qs, color=bar_colors, edgecolor="#888888", width=0.7)
-    ax_feat.set_xlabel("Quantile Level", fontsize=11)
+    ax_feat.set_xlabel("Quantile Point (0% to 100%)", fontsize=11)
     ax_feat.set_ylabel("Speed value (km/h)", fontsize=11)
     ax_feat.set_title(
         "Resulting 21-element Feature Vector\n"
-        "(one bar per quantile level)",
+        "(one bar per quantile point; 20 equal intervals between them)",
         fontsize=10,
     )
     ax_feat.set_xticks(range(len(x_labels)))
@@ -978,8 +978,8 @@ def fig_quantile_encoding(telem):
     ax_feat.legend(handles=[red_patch, gray_patch], fontsize=8)
 
     fig.suptitle(
-        "Quantile-Level Feature Encoding of a Telematics Signal\n"
-        "The full empirical distribution is summarised as 21 quantile values (Q0 – Q100, step 5 %)",
+        "Quantile-Point Feature Encoding of a Telematics Signal\n"
+        "The full empirical distribution is summarised as 21 quantile values (Q0–Q100, 20 equal intervals of 5 %)",
         fontsize=11, fontweight="bold",
     )
     fig.tight_layout()
@@ -990,24 +990,30 @@ def fig_quantile_encoding(telem):
 
 
 # ---------------------------------------------------------------------------
-# Figure 13 – Quantile level selection (justify 20 levels / 21 points)
+# Figure 13 – Quantile level selection (justify 20 intervals / 21 points)
 # ---------------------------------------------------------------------------
 
 def fig_quantile_level_selection(telem, lc_train):
     """Show Gamma-GLM deviance as a function of the quantile-grid resolution.
 
-    Candidate grids ranging from coarse (5 levels, step 20 %) to fine
-    (51 levels, step 2 %) are evaluated.  For each grid a GMM k=6 clustering
-    is fitted on the resulting PCA features and the Gamma-GLM deviance is
-    computed in-sample.  The chosen grid (20 levels / 21 points, step 5 %)
-    is highlighted.
+    Candidate grids ranging from coarse (4 intervals / 5 points, step 25 %)
+    to fine (50 intervals / 51 points, step 2 %) are evaluated.  For each
+    grid a **Ridge regressor** (the same model family used by the live
+    pipeline) is scored with **RepeatedKFold** (5 folds × 3 repeats) OOF
+    deviance, so the comparison is unbiased and directly comparable to the
+    pipeline evaluation.  The chosen grid (20 intervals / 21 points, step
+    5 %) is highlighted.
 
-    This figure gives a data-driven justification for the chosen resolution:
-    coarser grids lose distributional detail; finer grids add noise without
-    improving the GLM fit.
+    Note on feature counts
+    ----------------------
+    ``np.linspace(0, 1, n_pts)`` produces ``n_pts`` quantile **points**,
+    which define ``n_pts - 1`` equal-width **intervals**.  Because we store
+    one feature per *point*, a grid labelled "20 intervals" produces 21
+    features per signal.
     """
     # Candidate resolutions: (n_intervals, n_points) pairs
-    # n_intervals = number of 0–100 steps; n_points = n_intervals + 1
+    # n_intervals = number of equal-width steps across [0, 1]
+    # n_points    = n_intervals + 1  (fence-post count; one feature per point)
     candidates = [
         (4,  5),    # step 25 %
         (5,  6),    # step 20 %
@@ -1020,7 +1026,8 @@ def fig_quantile_level_selection(telem, lc_train):
     ]
 
     deviances = []
-    labels = []
+
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
 
     for n_intervals, n_pts in candidates:
         q_levels = np.linspace(0, 1, n_pts)
@@ -1055,31 +1062,52 @@ def fig_quantile_level_selection(telem, lc_train):
         pca = PCA(n_components=n_pca, random_state=42)
         X_pca = pca.fit_transform(X_scaled)
 
-        gmm = GaussianMixture(
-            n_components=6, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
-        )
-        raw_labels = gmm.fit_predict(X_pca)
+        # Ridge regression OOF evaluation (matches the live pipeline)
+        train_mask = feat_df["PolicyID"].isin(claim_by_policy.index)
+        X_train = X_pca[train_mask]
+        policy_ids_train = feat_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tr = len(policy_ids_train)
 
-        policy_cluster = dict(zip(feat_df["PolicyID"], raw_labels))
-        df_lc = lc_train.copy()
-        df_lc["cluster"] = df_lc["PolicyID"].map(policy_cluster)
-        cluster_means = df_lc.groupby("cluster")["claim_amount"].mean().sort_values()
-        label_to_tier = {c: t + 1 for t, c in enumerate(cluster_means.index)}
-        df_lc["driver_risk_tier"] = df_lc["cluster"].map(label_to_tier).astype(str)
+        rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for tr_idx, val_idx in rkf.split(X_train):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
 
         try:
-            dev = _fit_glm(df_lc, _FULL_FORMULA,
+            oof_tiers = (
+                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+            policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+            df_oof = lc_train.copy()
+            df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+            dev = _fit_glm(df_oof, _FULL_FORMULA,
                            extra_cats=["driver_risk_tier"]).deviance
         except Exception:
             dev = float("nan")
 
         deviances.append(dev)
-        labels.append(f"{n_intervals}\nlevels\n({n_pts} pts)")
+
+    labels = [
+        f"{n_int}\nintervals\n({n_pt} pts)"
+        for n_int, n_pt in candidates
+    ]
+
+    # Auto-detect winner (lowest valid OOF deviance)
+    valid_deviances = [(i, d) for i, d in enumerate(deviances) if not np.isnan(d)]
+    winner_idx = min(valid_deviances, key=lambda x: x[1])[0] if valid_deviances else 0
+    winner_n_intervals = candidates[winner_idx][0]
 
     palette = sns.color_palette("pastel")
     colors = [
-        sns.color_palette("Set2")[2] if n == 20 else palette[0]
-        for n, _ in candidates
+        sns.color_palette("Set2")[2] if i == winner_idx else palette[0]
+        for i in range(len(candidates))
     ]
 
     fig, ax = plt.subplots(figsize=FIGSIZE)
@@ -1091,25 +1119,28 @@ def fig_quantile_level_selection(telem, lc_train):
                     bar.get_height() + 0.03,
                     f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
 
-    # Highlight chosen configuration
-    chosen_idx = [n for n, _ in candidates].index(20)
+    # Annotate the winner
     ax.text(
-        bars[chosen_idx].get_x() + bars[chosen_idx].get_width() / 2,
-        bars[chosen_idx].get_height() + 0.25,
-        "★ Chosen", ha="center", fontsize=9, color="#226622", fontweight="bold",
+        bars[winner_idx].get_x() + bars[winner_idx].get_width() / 2,
+        bars[winner_idx].get_height() + 0.25,
+        "★ Best", ha="center", fontsize=9, color="#226622", fontweight="bold",
     )
 
-    chosen_patch = mpatches.Patch(color=sns.color_palette("Set2")[2],
-                                   label="Chosen (20 levels / step 5 %)")
+    winner_n_pts = candidates[winner_idx][1]
+    winner_patch = mpatches.Patch(
+        color=sns.color_palette("Set2")[2],
+        label=f"Best ({winner_n_intervals} intervals / {winner_n_pts} pts)",
+    )
     other_patch = mpatches.Patch(color=palette[0], label="Other resolutions")
-    ax.legend(handles=[chosen_patch, other_patch], fontsize=9)
+    ax.legend(handles=[winner_patch, other_patch], fontsize=9)
 
-    ax.set_xlabel("Quantile-Grid Resolution", fontsize=11)
-    ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
+    ax.set_xlabel("Quantile-Grid Resolution (intervals / pts)", fontsize=11)
+    ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
     ax.set_title(
-        "Quantile-Level Selection – GLM Deviance vs. Grid Resolution\n"
-        "(GMM k=6 clustering; lower deviance = better predictive signal)",
-        fontsize=12,
+        "Quantile-Interval Selection – Ridge Regression OOF Deviance vs. Grid Resolution\n"
+        "(Ridge regression, RepeatedKFold 5×3 cross-validation;\n"
+        "'intervals' = equal-width steps, 'pts' = quantile points = features per signal)",
+        fontsize=11,
     )
     valid = [d for d in deviances if not np.isnan(d)]
     if valid:

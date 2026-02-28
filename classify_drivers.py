@@ -98,10 +98,14 @@ warnings.filterwarnings("ignore")
 DATA_DIR = "data"
 
 # Resolution of the quantile grid used to represent each signal's distribution.
-# 21 evenly-spaced levels (0%, 5%, 10%, …, 100%, i.e. step = 5%) capture the
-# full shape of each distribution without singling out any particular percentile.
-# Finer grids were tested and increased deviance (2%-step → 33.69, 1%-step →
-# 33.79 vs 33.63 here), so the 5% grid is kept (see PR discussion for details).
+# np.linspace(0, 1, 21) produces 21 evenly-spaced quantile *points*
+# (0%, 5%, 10%, …, 100%), which define 20 equal-width intervals.
+# Each of the 7 signals therefore contributes 21 features to the feature
+# matrix (one per quantile point), for a total of 7 × 21 + 1 = 148 features
+# (including n_trips).  The 5%-step grid (20 intervals / 21 points) was
+# chosen by comparing Ridge-regression OOF deviance across 8 candidate
+# resolutions; coarser grids lose distributional detail, finer grids add
+# noise without improving the GLM fit (see report/13_quantile_level_selection.png).
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 
 # Number of PCA components retained after standardisation.
@@ -164,10 +168,16 @@ def engineer_features(
     """Return a per-policy feature matrix using full empirical distributions.
 
     For each telematics signal, the complete distribution is captured via an
-    evenly-spaced quantile grid (_QUANTILE_LEVELS).  No individual quantile
-    is chosen as "the important one"; the full shape is represented uniformly
-    and PCA (applied in the main pipeline) learns which combinations of
-    distributional features separate policies most.
+    evenly-spaced quantile grid (_QUANTILE_LEVELS = ``np.linspace(0, 1, 21)``).
+    That grid has **21 quantile points** (0 %, 5 %, 10 %, …, 100 %), which
+    define 20 equal-width intervals.  Each signal therefore contributes **21
+    features** to the feature matrix (one numeric value per quantile point).
+    With 7 signals this gives 7 × 21 = 147 distributional features, plus the
+    scalar ``n_trips`` count = **148 features per policy**.
+
+    No individual quantile is chosen as "the important one"; the full shape
+    is represented uniformly and PCA (applied in the main pipeline) learns
+    which combinations of distributional features separate policies most.
 
     Signals encoded:
       - gps_speed_kph
