@@ -34,14 +34,22 @@ a ground-truth signal:
 1. The mean claim amount per policy is computed from the training data and
    binned into k ∈ {4, 5, 6} quantile tiers to create tier labels.
 
-2. A Gradient Boosting classifier is trained on the same PCA-reduced
-   telematics features to predict those labels.
+2. A Gradient Boosting classifier is trained to predict those labels from the
+   same PCA-reduced telematics features.
 
-3. GLM deviance for each k is recorded and entered into the same comparison
-   pool as the unsupervised candidates.
+3. **Model selection** uses stratified k-fold cross-validation (5 folds):
+   out-of-fold (OOF) tier predictions are generated for all training policies
+   and the GLM deviance is computed on those OOF predictions.  This gives an
+   unbiased estimate that avoids inflating the supervised score by evaluating
+   on the same data used to derive labels.
 
-The approach with the lowest overall deviance wins and is used to assign
-driver_risk_tier to both LC_train.csv and LC_test.csv.
+4. After the best configuration is selected, a stratified 80/20 train-test
+   split of the 105 training policies provides a held-out accuracy estimate
+   for the winning supervised model.
+
+5. The final classifier is retrained on all 105 training policies and its
+   predictions are used to assign driver_risk_tier in both LC_train.csv and
+   LC_test.csv.
 """
 
 import warnings
@@ -55,6 +63,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.mixture import GaussianMixture
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -247,15 +256,19 @@ def _run_supervised(
     X: np.ndarray,
     lc_train: pd.DataFrame,
     n_tiers: int,
+    cv_folds: int = 5,
 ) -> tuple[np.ndarray, float]:
     """Assign risk tiers using a supervised gradient-boosting classifier.
 
-    Training labels are derived by binning each policy's mean claim amount
-    (from ``lc_train``) into ``n_tiers`` equal-frequency quantile buckets,
-    so tier 1 corresponds to the lowest claim amounts and tier ``n_tiers`` to
-    the highest.  A :class:`~sklearn.ensemble.GradientBoostingClassifier` is
-    then trained on the PCA-reduced telematics features and used to predict
-    tiers for every policy (train and test alike).
+    **Model selection** uses stratified k-fold cross-validation to generate
+    out-of-fold (OOF) tier predictions for all training policies.  The
+    Gamma-GLM deviance is evaluated on those OOF predictions, giving an
+    *unbiased* estimate suitable for comparison against the unsupervised
+    candidates.
+
+    **Final model** is trained on *all* training policies (once the best
+    configuration has been selected) and is used to predict tiers for every
+    policy (train and test alike).
 
     Parameters
     ----------
@@ -268,43 +281,58 @@ def _run_supervised(
         Training loss-cost data with ``PolicyID`` and ``claim_amount`` columns.
     n_tiers:
         Number of risk tiers (typically 4, 5, or 6).
+    cv_folds:
+        Number of stratified cross-validation folds used for model selection
+        (default 5).
 
     Returns
     -------
-    labels : np.ndarray
-        Predicted tier (1-based) for each policy in ``features_df``.
-    deviance : float
-        Gamma-GLM deviance on the training set using these tier assignments.
+    final_tiers : np.ndarray
+        Tier (1-based) predicted by the final model trained on all training
+        policies, for every policy in ``features_df``.
+    cv_deviance : float
+        GLM deviance computed on OOF predictions (used for model selection).
     """
     # Mean claim amount per training policy → supervised tier labels
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
-    X_train = X[train_mask]
+    X_train_all = X[train_mask]
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
     # Quantile-bin claim amounts into n_tiers balanced buckets (1-based)
-    tier_labels = pd.qcut(
-        claims_train, q=n_tiers, labels=False, duplicates="drop"
-    ).astype(int) + 1
+    tier_labels = (
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+        .astype(int) + 1
+    )
 
-    # Train the classifier
-    clf = GradientBoostingClassifier(n_estimators=100, random_state=42)
-    clf.fit(X_train, tier_labels)
+    # ------------------------------------------------------------------
+    # Cross-validation: OOF predictions for unbiased model selection
+    # ------------------------------------------------------------------
+    oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
+    skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
+    for train_idx, val_idx in skf.split(X_train_all, tier_labels):
+        clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf_cv.fit(X_train_all[train_idx], tier_labels[train_idx])
+        oof_tiers[val_idx] = clf_cv.predict(X_train_all[val_idx])
 
-    # Predict tiers for every policy (including test)
-    predicted_tiers = clf.predict(X)
-
-    # Evaluate GLM deviance on training data
-    policy_tier_map = dict(zip(features_df["PolicyID"], predicted_tiers))
-    df = lc_train.copy()
-    df["driver_risk_tier"] = df["PolicyID"].map(policy_tier_map).astype(str)
+    # GLM deviance on OOF predictions (the score used for model selection)
+    policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+    df_oof = lc_train.copy()
+    df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
     try:
-        deviance = _fit_glm(df, extra_cats=["driver_risk_tier"])
+        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
     except Exception:
-        deviance = float("inf")
+        cv_deviance = float("inf")
 
-    return predicted_tiers, deviance
+    # ------------------------------------------------------------------
+    # Final model: train on ALL training policies
+    # ------------------------------------------------------------------
+    clf_final = GradientBoostingClassifier(n_estimators=100, random_state=42)
+    clf_final.fit(X_train_all, tier_labels)
+    final_tiers = clf_final.predict(X)  # all policies (train + test)
+
+    return final_tiers, cv_deviance
 
 
 # ---------------------------------------------------------------------------
@@ -414,9 +442,37 @@ def run_classification():
     best_labels = best["labels"]
 
     if best["supervised"]:
-        # Supervised tiers are already optimally ordered (derived from
-        # quantile-binned claim amounts), so no permutation search needed.
-        print("Using supervised tier assignments (no permutation search needed).")
+        # ------------------------------------------------------------------
+        # Train-test split validation for the selected supervised model
+        # ------------------------------------------------------------------
+        print("\nValidating selected supervised model on a held-out policy split...")
+        claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+        train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+        X_train_all = X[train_mask]
+        policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tiers = best["k"]
+        tier_labels = (
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+        X_tr, X_val, y_tr, y_val, pids_tr, pids_val = train_test_split(
+            X_train_all, tier_labels, policy_ids_train,
+            test_size=0.2, random_state=42, stratify=tier_labels,
+        )
+        clf_split = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf_split.fit(X_tr, y_tr)
+        val_preds = clf_split.predict(X_val)
+        val_acc = np.mean(val_preds == y_val)
+        print(
+            f"  Hold-out accuracy: {val_acc:.1%} "
+            f"({int(val_acc * len(pids_val))}/{len(pids_val)} policies correct)"
+        )
+
+        # Final tier assignments come from best["labels"], which was produced
+        # by _run_supervised() using the full-data model (all 105 training
+        # policies), so no permutation search is needed.
+        print("Using supervised tier assignments (final model trained on all policies).")
         final_tiers = best_labels
     else:
         # Optimise cluster ordering for the winning unsupervised configuration

@@ -43,6 +43,7 @@ from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.mixture import GaussianMixture
+from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -338,7 +339,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 dev = float("nan")
             model_deviances.append((f"{model_name}\nk={n_clusters}", dev))
 
-    # Supervised approach × k ∈ {4, 5, 6}
+    # Supervised approach × k ∈ {4, 5, 6}: use 5-fold CV for unbiased deviance
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
     X_train = X_pca[train_mask]
@@ -350,10 +351,13 @@ def fig_model_selection(features_df, X_pca, lc_train):
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
             .astype(int) + 1
         )
-        clf_sup = GradientBoostingClassifier(n_estimators=100, random_state=42)
-        clf_sup.fit(X_train, target_tiers)
-        predicted = clf_sup.predict(X_pca)
-        policy_tier = dict(zip(features_df["PolicyID"], predicted))
+        oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
+        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        for train_idx, val_idx in skf.split(X_train, target_tiers):
+            clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
+            clf_cv.fit(X_train[train_idx], target_tiers[train_idx])
+            oof_tiers[val_idx] = clf_cv.predict(X_train[val_idx])
+        policy_tier = dict(zip(policy_ids_train, oof_tiers))
         df = lc_train.copy()
         df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
         try:
@@ -361,7 +365,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                            extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
-        model_deviances.append((f"Supervised\nk={n_tiers}", dev))
+        model_deviances.append((f"Supervised\nk={n_tiers}\n(CV)", dev))
 
     labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
@@ -387,7 +391,11 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
-    ax.set_title("Model Selection – GLM Deviance by Configuration\n(Unsupervised Clustering vs Supervised)", fontsize=12)
+    ax.set_title(
+        "Model Selection – GLM Deviance by Configuration\n"
+        "(Unsupervised Clustering vs Supervised; supervised bars use 5-fold CV)",
+        fontsize=12,
+    )
     ax.legend(fontsize=9)
     ax.set_ylim(bottom=min(d for d in deviances if not np.isnan(d)) - 1)
 
