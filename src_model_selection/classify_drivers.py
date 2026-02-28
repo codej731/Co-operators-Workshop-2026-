@@ -34,26 +34,19 @@ Supervised path
 ---------------
 A supervised approach is also evaluated alongside the unsupervised candidates.
 Because claim amounts are available for all 105 training policies, they act as
-a ground-truth signal.
+a ground-truth signal.  Only **interpretable** model families are used, as
+required for insurance pricing applications.
 
-Three supervised / semi-supervised families are compared:
+Two supervised / semi-supervised families are compared:
 
-**GradientBoostingClassifier (GBClassifier)**
-1. Mean claim amount per policy is quantile-binned into k ∈ {4, 5, 6} tiers.
-2. Model selection uses *stratified* 5-fold CV (`StratifiedKFold`): OOF tier
-   predictions are collected and GLM deviance is computed on those OOF
-   predictions, giving an unbiased score without in-sample inflation.
-3. The final classifier is retrained on all 105 training policies.
-
-**Ordinal regressors (Ridge / ElasticNet / GradientBoostingRegressor)**
+**Ordinal regressors (Ridge / ElasticNet)**
 1. Mean claim amount is used as a *continuous* regression target so the
    model's output is inherently ordered.
 2. Model selection uses `RepeatedKFold` (5 splits × 3 repeats), which yields
    15 validation splits.  Each policy's OOF claim-amount predictions are
    *averaged* across the repeats to reduce variance before being quantile-
-   binned into k ∈ {4, 5, 6} tiers.  Ridge, ElasticNet, and
-   GradientBoostingRegressor are evaluated; the one with lower CV deviance
-   is chosen.
+   binned into k ∈ {4, 5, 6} tiers.  Ridge and ElasticNet are evaluated;
+   the one with lower CV deviance is chosen.
 3. The final model is retrained on all training policies; tier boundaries are
    derived from the training-set predictions and applied to all policies.
 
@@ -85,13 +78,11 @@ import statsmodels.formula.api as smf
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
 from sklearn.impute import KNNImputer
 from sklearn.model_selection import (
     RepeatedKFold,
-    StratifiedKFold,
     train_test_split,
 )
 from sklearn.preprocessing import StandardScaler
@@ -390,97 +381,8 @@ def _order_by_claim_mean(
     cluster_means = df.groupby("cluster")["claim_amount"].mean().sort_values()
     return {cluster: tier + 1 for tier, cluster in enumerate(cluster_means.index)}
 
-
 # ---------------------------------------------------------------------------
-# Supervised classification via claim-amount labels
-# ---------------------------------------------------------------------------
-
-def _run_supervised(
-    features_df: pd.DataFrame,
-    X: np.ndarray,
-    lc_train: pd.DataFrame,
-    n_tiers: int,
-    cv_folds: int = 5,
-) -> tuple[np.ndarray, float]:
-    """Assign risk tiers using a supervised gradient-boosting classifier.
-
-    **Model selection** uses stratified k-fold cross-validation to generate
-    out-of-fold (OOF) tier predictions for all training policies.  The
-    Gamma-GLM deviance is evaluated on those OOF predictions, giving an
-    *unbiased* estimate suitable for comparison against the unsupervised
-    candidates.
-
-    **Final model** is trained on *all* training policies (once the best
-    configuration has been selected) and is used to predict tiers for every
-    policy (train and test alike).
-
-    Parameters
-    ----------
-    features_df:
-        Per-policy feature table with a ``PolicyID`` column (same order as
-        rows in ``X``).
-    X:
-        PCA-reduced feature matrix (one row per policy).
-    lc_train:
-        Training loss-cost data with ``PolicyID`` and ``claim_amount`` columns.
-    n_tiers:
-        Number of risk tiers (typically 4, 5, or 6).
-    cv_folds:
-        Number of stratified cross-validation folds used for model selection
-        (default 5).
-
-    Returns
-    -------
-    final_tiers : np.ndarray
-        Tier (1-based) predicted by the final model trained on all training
-        policies, for every policy in ``features_df``.
-    cv_deviance : float
-        GLM deviance computed on OOF predictions (used for model selection).
-    """
-    # Mean claim amount per training policy → supervised tier labels
-    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
-    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
-    X_train_all = X[train_mask]
-    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
-    claims_train = claim_by_policy.loc[policy_ids_train].values
-
-    # Quantile-bin claim amounts into n_tiers balanced buckets (1-based)
-    tier_labels = (
-        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
-        .astype(int) + 1
-    )
-
-    # ------------------------------------------------------------------
-    # Cross-validation: OOF predictions for unbiased model selection
-    # ------------------------------------------------------------------
-    oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
-    skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
-    for train_idx, val_idx in skf.split(X_train_all, tier_labels):
-        clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
-        clf_cv.fit(X_train_all[train_idx], tier_labels[train_idx])
-        oof_tiers[val_idx] = clf_cv.predict(X_train_all[val_idx])
-
-    # GLM deviance on OOF predictions (the score used for model selection)
-    policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
-    df_oof = lc_train.copy()
-    df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
-    try:
-        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
-    except Exception:
-        cv_deviance = float("inf")
-
-    # ------------------------------------------------------------------
-    # Final model: train on ALL training policies
-    # ------------------------------------------------------------------
-    clf_final = GradientBoostingClassifier(n_estimators=100, random_state=42)
-    clf_final.fit(X_train_all, tier_labels)
-    final_tiers = clf_final.predict(X)  # all policies (train + test)
-
-    return final_tiers, cv_deviance
-
-
-# ---------------------------------------------------------------------------
-# Ordinal regression via non-tree learners (Ridge / ElasticNet)
+# Ordinal regression via interpretable learners (Ridge / ElasticNet)
 # ---------------------------------------------------------------------------
 
 def _run_regressor(
@@ -491,24 +393,24 @@ def _run_regressor(
     cv_splits: int = 5,
     cv_repeats: int = 3,
 ) -> tuple[np.ndarray, float]:
-    """Assign risk tiers via ordinal regression (Ridge, ElasticNet, or GBRegressor).
+    """Assign risk tiers via ordinal regression (Ridge or ElasticNet).
 
-    Regression targets are the continuous per-policy mean claim amounts, so
-    the model output is inherently ordered – no separate ordering step is
-    needed.  OOF predictions are averaged across repeats before being
-    quantile-binned into ``n_tiers`` balanced risk tiers.
+    Both models are interpretable linear regressors, making them suitable for
+    insurance pricing applications.  Regression targets are the continuous
+    per-policy mean claim amounts, so the model output is inherently ordered –
+    no separate ordering step is needed.  OOF predictions are averaged across
+    repeats before being quantile-binned into ``n_tiers`` balanced risk tiers.
 
     **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
     (``cv_splits`` folds × ``cv_repeats`` repeats), giving each training
     policy ``cv_repeats`` independent validation predictions whose average is
-    more stable than a single fold.  Ridge, ElasticNet, and
-    GradientBoostingRegressor are evaluated; the one with lower CV GLM
-    deviance is selected.
+    more stable than a single fold.  Ridge and ElasticNet are evaluated;
+    the one with lower CV GLM deviance is selected.
 
     Parameters
     ----------
     features_df, X, lc_train, n_tiers:
-        Same as :func:`_run_supervised`.
+        Same as :func:`_run_semisupervised`.
     cv_splits, cv_repeats:
         Fold count and repeat count for :class:`~sklearn.model_selection.RepeatedKFold`.
 
@@ -536,7 +438,6 @@ def _run_regressor(
     for reg_proto in [
         Ridge(alpha=1.0),
         ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
-        GradientBoostingRegressor(n_estimators=100, random_state=42),
     ]:
         # Accumulate OOF claim predictions across repeated folds
         oof_sum = np.zeros(n_train)
@@ -786,23 +687,6 @@ def run_classification():
             )
 
     # ------------------------------------------------------------------
-    # Supervised approach × k ∈ {4, 5, 6}  (GBClassifier, StratifiedKFold)
-    # ------------------------------------------------------------------
-    print("\nComparing supervised classifier models (GBClassifier, StratifiedKFold)...")
-    for n_tiers in [4, 5, 6]:
-        sup_labels, dev = _run_supervised(features_df, X, lc_train, n_tiers)
-        print(f"  GBClassifier k={n_tiers}: deviance = {dev:.4f}")
-        results.append(
-            {
-                "model": "GBClassifier",
-                "k": n_tiers,
-                "deviance": dev,
-                "labels": sup_labels.copy(),
-                "supervised": True,
-            }
-        )
-
-    # ------------------------------------------------------------------
     # Ordinal regressors × k ∈ {4, 5, 6}  (Ridge / ElasticNet, RepeatedKFold)
     # ------------------------------------------------------------------
     print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
@@ -820,9 +704,9 @@ def run_classification():
         )
 
     # ------------------------------------------------------------------
-    # Semi-supervised × k ∈ {4, 5, 6}  (GMM probs + Ridge/GBC)
+    # Semi-supervised × k ∈ {4, 5, 6}  (GMM probs + Ridge)
     # ------------------------------------------------------------------
-    print("\nComparing semi-supervised models (GMM probs + Ridge/GBClassifier)...")
+    print("\nComparing semi-supervised models (GMM probs + Ridge)...")
     for n_tiers in [4, 5, 6]:
         ss_labels, dev = _run_semisupervised(features_df, X, lc_train, n_tiers)
         print(f"  SemiSupervised k={n_tiers}: deviance = {dev:.4f}")
@@ -874,12 +758,7 @@ def run_classification():
             )
         )
 
-        if best["model"] == "GBClassifier":
-            clf_split = GradientBoostingClassifier(n_estimators=100, random_state=42)
-            clf_split.fit(X_tr, y_tr)
-            val_tiers = clf_split.predict(X_val)
-
-        elif best["model"] == "Regressor":
+        if best["model"] == "Regressor":
             reg_split = Ridge(alpha=1.0)
             reg_split.fit(X_tr, c_tr)
             tr_preds = reg_split.predict(X_tr)
