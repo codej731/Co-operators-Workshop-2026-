@@ -1,0 +1,621 @@
+"""Generate a visual report of the telematics driver-risk-tier classification.
+
+Produces a series of labelled PNG figures inside report/ that together document
+the full pipeline, model selection, and predictive performance of the updated
+loss cost GLM.
+
+Styling convention
+------------------
+- seaborn is used *only* for global style/palette setup (whitegrid + pastel).
+- All actual plotting is done with matplotlib (plt / ax calls).
+- FIGSIZE is defined once and used for every figure for visual consistency.
+
+Usage
+-----
+    python generate_report.py
+
+Figures produced
+----------------
+01_pipeline_overview.png         – annotated flow diagram of the 5-step pipeline
+02_pca_explained_variance.png    – cumulative explained variance vs. n components
+03_pca_scatter.png               – policies in PC1–PC2 space coloured by risk tier
+04_model_selection_deviance.png  – GLM deviance for all 6 clustering configs + baseline
+05_tier_distribution.png         – policy count per risk tier (train set)
+06_claim_by_tier.png             – claim amount box plots by risk tier
+07_glm_coefficients.png          – forest plot of risk-tier dummy coefficients
+08_deviance_improvement.png      – baseline vs. final model deviance comparison
+09_predicted_vs_actual.png       – predicted vs. actual claim amounts (both models)
+"""
+
+import os
+import warnings
+
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.mixture import GaussianMixture
+from sklearn.preprocessing import StandardScaler
+
+from src.data.loaders import load_telematics, load_test, load_train
+
+warnings.filterwarnings("ignore")
+
+# ---------------------------------------------------------------------------
+# Style constants
+# ---------------------------------------------------------------------------
+
+sns.set_style("whitegrid")
+sns.set_palette("pastel")
+
+FIGSIZE = (10, 6)          # default figure dimensions used throughout
+REPORT_DIR = "report"
+os.makedirs(REPORT_DIR, exist_ok=True)
+
+# Tier colour map – consistent across all figures that show individual tiers
+TIER_COLORS = {str(t): sns.color_palette("pastel")[t - 1] for t in range(1, 7)}
+
+# ---------------------------------------------------------------------------
+# Shared constants (must match classify_drivers.py)
+# ---------------------------------------------------------------------------
+
+_QUANTILE_LEVELS = np.linspace(0, 1, 21)
+_PCA_N_COMPONENTS = 30
+_GMM_REG_COVAR = 1e-5
+
+_BASE_FORMULA = (
+    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
+    "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
+    "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
+)
+_FULL_FORMULA = _BASE_FORMULA + " + driver_risk_tier"
+
+_CATEGORICAL_COLS = [
+    "pol_pay_freq", "pol_payd", "pol_usage",
+    "drv_sex1", "vh_fuel", "vh_type",
+]
+
+
+# ---------------------------------------------------------------------------
+# Helper: fit GLM and return result object
+# ---------------------------------------------------------------------------
+
+def _fit_glm(df: pd.DataFrame, formula: str, extra_cats=None):
+    df = df.copy()
+    cats = _CATEGORICAL_COLS + (extra_cats or [])
+    for col in cats:
+        if col in df.columns:
+            df[col] = df[col].astype("category")
+    return smf.glm(
+        formula=formula,
+        data=df,
+        family=sm.families.Gamma(link=sm.families.links.Log()),
+    ).fit(disp=False)
+
+
+def _order_by_claim_mean(raw_labels, features_df, lc_train):
+    """Map raw cluster labels to 1-based risk tiers ordered by ascending mean claim.
+
+    Parameters
+    ----------
+    raw_labels : array-like
+        Cluster label for each policy (same order as features_df).
+    features_df : pd.DataFrame
+        Per-policy feature table; must contain a 'PolicyID' column.
+    lc_train : pd.DataFrame
+        Training loss-cost data; must contain 'PolicyID' and 'claim_amount'.
+
+    Returns
+    -------
+    dict
+        Mapping {raw_label: risk_tier (int, 1-based)}.
+    """
+    policy_cluster = dict(zip(features_df["PolicyID"], raw_labels))
+    df = lc_train.copy()
+    df["cluster"] = df["PolicyID"].map(policy_cluster)
+    cluster_means = df.groupby("cluster")["claim_amount"].mean().sort_values()
+    return {cluster: tier + 1 for tier, cluster in enumerate(cluster_means.index)}
+
+
+def _deviance_only(df):
+    """Fit the baseline GLM (no risk tier) and return its deviance."""
+    return _fit_glm(df, _BASE_FORMULA).deviance
+
+
+# ---------------------------------------------------------------------------
+# Build feature matrix + PCA (shared across multiple figures)
+# ---------------------------------------------------------------------------
+
+def build_pca_space(telem, lc_train):
+    """Return (features_df, X_pca, pca, scaler)."""
+    records = []
+    for policy_id, grp in telem.groupby("PolicyID"):
+        row: dict = {"PolicyID": policy_id}
+        x, y, z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(x**2 + y**2 + z**2)
+        signals = {
+            "speed":       grp["gps_speed_kph"],
+            "accel_mag":   accel_mag,
+            "z_accel":     z,
+            "rpm":         grp["rpm"],
+            "engine_load": grp["engine_load"],
+            "throttle":    grp["throttle_pos"],
+            "kmpl":        grp["kmpl"].replace(0, np.nan),
+        }
+        for sig_name, sig in signals.items():
+            qs = sig.quantile(_QUANTILE_LEVELS).values
+            for level, q in zip(_QUANTILE_LEVELS, qs):
+                row[f"{sig_name}_q{int(round(level * 100)):03d}"] = q
+        row["n_trips"] = grp["tripID"].nunique()
+        records.append(row)
+
+    features_df = pd.DataFrame(records)
+    num_cols = [c for c in features_df.columns if c != "PolicyID"]
+    features_df[num_cols] = features_df[num_cols].fillna(features_df[num_cols].median())
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(features_df[num_cols])
+    pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+    X_pca = pca.fit_transform(X_scaled)
+    return features_df, X_pca, pca, scaler
+
+
+# ---------------------------------------------------------------------------
+# Figure 1 – Pipeline overview
+# ---------------------------------------------------------------------------
+
+def fig_pipeline_overview():
+    fig, ax = plt.subplots(figsize=(FIGSIZE[0], 8))
+    ax.set_xlim(0, 10)
+    ax.set_ylim(0, 10.5)
+    ax.axis("off")
+
+    steps = [
+        ("1  Telematics signals\n(speed, accel, RPM, …)",
+         "7 signals × 21 quantile\nlevels → 148 features/policy"),
+        ("2  Standardisation +\nPCA (30 components)",
+         "98.6% variance retained;\nPCA learns distributional\nstructure from data"),
+        ("3  Clustering\n(KMeans / GMM, k∈{4,5,6})",
+         "6 configurations;\neach scored by\nGamma-GLM deviance"),
+        ("4  Winner: GMM k=6\n(deviance 33.63)",
+         "Best configuration\nchosen automatically"),
+        ("5  Tier ordering\n(permutation search)",
+         "Exhaustive search (≤720\npermutations) maps\nclusters → tiers 1–6"),
+    ]
+
+    box_width, box_height = 3.2, 1.4
+    x_left, x_right = 0.5, 5.8
+    n_steps = len(steps)
+    y_top, y_bottom = 8.8, 1.2
+    step_gap = (y_top - y_bottom) / (n_steps - 1)
+    y_positions = [y_top - i * step_gap for i in range(n_steps)]
+    palette = sns.color_palette("pastel")
+
+    for i, ((title, detail), y) in enumerate(zip(steps, y_positions)):
+        color = palette[i % len(palette)]
+        rect_l = mpatches.FancyBboxPatch(
+            (x_left, y - box_height / 2), box_width, box_height,
+            boxstyle="round,pad=0.1", linewidth=1.2,
+            edgecolor="#888888", facecolor=color,
+        )
+        rect_r = mpatches.FancyBboxPatch(
+            (x_right, y - box_height / 2), box_width, box_height,
+            boxstyle="round,pad=0.1", linewidth=1.2,
+            edgecolor="#cccccc", facecolor="#f9f9f9",
+        )
+        ax.add_patch(rect_l)
+        ax.add_patch(rect_r)
+        ax.text(x_left + box_width / 2, y, title,
+                ha="center", va="center", fontsize=9, fontweight="bold")
+        ax.text(x_right + box_width / 2, y, detail,
+                ha="center", va="center", fontsize=8.5, color="#444444")
+
+        # Arrow between step boxes
+        ax.annotate("", xy=(x_right, y), xytext=(x_left + box_width, y),
+                    arrowprops=dict(arrowstyle="->", color="#555555", lw=1.2))
+
+        # Arrow down to next step
+        if i < len(steps) - 1:
+            y_next = y_positions[i + 1]
+            ax.annotate(
+                "", xy=(x_left + box_width / 2, y_next + box_height / 2),
+                xytext=(x_left + box_width / 2, y - box_height / 2),
+                arrowprops=dict(arrowstyle="->", color="#555555", lw=1.2),
+            )
+
+    ax.set_title(
+        "Telematics Driver Risk-Tier Classification – Pipeline Overview",
+        fontsize=12, fontweight="bold", pad=10,
+    )
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "01_pipeline_overview.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 2 – PCA explained variance
+# ---------------------------------------------------------------------------
+
+def fig_pca_explained_variance(pca):
+    cumvar = np.cumsum(pca.explained_variance_ratio_)
+    n_full = len(cumvar)
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    ax.plot(range(1, n_full + 1), cumvar * 100,
+            marker="o", markersize=4, linewidth=1.8,
+            color=sns.color_palette("pastel")[0])
+    ax.axhline(95, color="#aaaaaa", linestyle="--", linewidth=1, label="95% threshold")
+    ax.axhline(98.6, color="#888888", linestyle=":", linewidth=1, label="98.6% (30 components)")
+    ax.axvline(30, color=sns.color_palette("pastel")[1], linestyle="--",
+               linewidth=1.5, label=f"Chosen: 30 components")
+    ax.fill_between(range(1, n_full + 1), cumvar * 100, alpha=0.15,
+                    color=sns.color_palette("pastel")[0])
+    ax.set_xlabel("Number of PCA Components", fontsize=11)
+    ax.set_ylabel("Cumulative Explained Variance (%)", fontsize=11)
+    ax.set_title("PCA – Cumulative Explained Variance of Quantile Features", fontsize=12)
+    ax.legend(fontsize=9)
+    ax.set_xlim(1, n_full)
+    ax.set_ylim(0, 101)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "02_pca_explained_variance.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 3 – Policies in PCA space
+# ---------------------------------------------------------------------------
+
+def fig_pca_scatter(features_df, X_pca, lc_train):
+    # Map PolicyID → tier from lc_train
+    policy_tier = (
+        lc_train[["PolicyID", "driver_risk_tier"]]
+        .drop_duplicates("PolicyID")
+        .set_index("PolicyID")["driver_risk_tier"]
+        .astype(str)
+    )
+    tiers = features_df["PolicyID"].map(policy_tier).fillna("?")
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    for tier in sorted(tiers.unique()):
+        mask = tiers == tier
+        color = TIER_COLORS.get(tier, "#cccccc")
+        ax.scatter(
+            X_pca[mask, 0], X_pca[mask, 1],
+            c=[color], label=f"Tier {tier}",
+            s=60, edgecolors="white", linewidths=0.5,
+        )
+
+    ax.set_xlabel("Principal Component 1", fontsize=11)
+    ax.set_ylabel("Principal Component 2", fontsize=11)
+    ax.set_title("Policies in PCA Space (PC1 vs PC2) Coloured by Risk Tier", fontsize=12)
+    ax.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "03_pca_scatter.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 4 – Model selection deviance comparison
+# ---------------------------------------------------------------------------
+
+def fig_model_selection(features_df, X_pca, lc_train):
+    baseline_dev = _fit_glm(lc_train, _BASE_FORMULA).deviance
+
+    model_deviances = []
+    for n_clusters in [4, 5, 6]:
+        for model_name, clf in [
+            ("KMeans", KMeans(n_clusters=n_clusters, random_state=42, n_init=10)),
+            ("GMM", GaussianMixture(
+                n_components=n_clusters, random_state=42, n_init=5,
+                reg_covar=_GMM_REG_COVAR)),
+        ]:
+            labels = clf.fit_predict(X_pca)
+            proxy_map = _order_by_claim_mean(labels, features_df, lc_train)
+            policy_tier = dict(zip(features_df["PolicyID"],
+                                   [proxy_map[l] for l in labels]))
+            df = lc_train.copy()
+            df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+            try:
+                dev = _fit_glm(df, _FULL_FORMULA,
+                               extra_cats=["driver_risk_tier"]).deviance
+            except (np.linalg.LinAlgError, ValueError):
+                dev = float("nan")
+            model_deviances.append((f"{model_name}\nk={n_clusters}", dev))
+
+    labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
+    deviances = [baseline_dev] + [m[1] for m in model_deviances]
+
+    palette = sns.color_palette("pastel", len(labels_x))
+    # Highlight the winner
+    valid_deviances = [d for d in deviances if not np.isnan(d)]
+    if not valid_deviances:
+        raise RuntimeError("All clustering configurations failed during model selection.")
+    best_idx = deviances.index(min(valid_deviances))
+    colors = [palette[i] if i != best_idx else
+              sns.color_palette("Set2")[2]
+              for i in range(len(labels_x))]
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    bars = ax.bar(labels_x, deviances, color=colors, edgecolor="#888888", width=0.55)
+    ax.axhline(baseline_dev, color="#cc4444", linestyle="--", linewidth=1.2,
+               label=f"Baseline ({baseline_dev:.2f})")
+
+    for bar, dev in zip(bars, deviances):
+        ax.text(bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.05,
+                f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
+
+    ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
+    ax.set_title("Model Selection – GLM Deviance by Clustering Configuration", fontsize=12)
+    ax.legend(fontsize=9)
+    ax.set_ylim(bottom=min(d for d in deviances if not np.isnan(d)) - 1)
+
+    # Annotate winner
+    ax.text(
+        bars[best_idx].get_x() + bars[best_idx].get_width() / 2,
+        bars[best_idx].get_height() + 0.45,
+        "★ Winner", ha="center", fontsize=8.5, color="#226622",
+    )
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "04_model_selection_deviance.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+    return baseline_dev
+
+
+# ---------------------------------------------------------------------------
+# Figure 5 – Risk tier distribution
+# ---------------------------------------------------------------------------
+
+def fig_tier_distribution(lc_train):
+    policy_tiers = (
+        lc_train[["PolicyID", "driver_risk_tier"]]
+        .drop_duplicates("PolicyID")
+    )
+    counts = policy_tiers["driver_risk_tier"].astype(str).value_counts().sort_index()
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    bars = ax.bar(
+        counts.index,
+        counts.values,
+        color=[TIER_COLORS.get(t, "#cccccc") for t in counts.index],
+        edgecolor="#888888",
+    )
+    for bar, val in zip(bars, counts.values):
+        ax.text(bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.3,
+                str(val), ha="center", va="bottom", fontsize=10)
+
+    ax.set_xlabel("Driver Risk Tier", fontsize=11)
+    ax.set_ylabel("Number of Policies", fontsize=11)
+    ax.set_title("Risk Tier Distribution (Training Set – 105 Policies)", fontsize=12)
+    ax.set_xticks(counts.index)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "05_tier_distribution.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 6 – Claim amount by risk tier
+# ---------------------------------------------------------------------------
+
+def fig_claim_by_tier(lc_train):
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["driver_risk_tier"].astype(str)
+    tiers = sorted(df["driver_risk_tier"].unique())
+
+    data_by_tier = [df[df["driver_risk_tier"] == t]["claim_amount"].values
+                    for t in tiers]
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    bp = ax.boxplot(
+        data_by_tier,
+        patch_artist=True,
+        medianprops=dict(color="#555555", linewidth=1.8),
+        whiskerprops=dict(linewidth=1.2),
+        capprops=dict(linewidth=1.2),
+        flierprops=dict(marker="o", markersize=3, alpha=0.5),
+    )
+    for patch, tier in zip(bp["boxes"], tiers):
+        patch.set_facecolor(TIER_COLORS.get(tier, "#cccccc"))
+
+    # Overlay mean markers
+    means = [np.mean(d) for d in data_by_tier]
+    ax.plot(range(1, len(tiers) + 1), means, "D", color="#cc4444",
+            markersize=6, label="Mean", zorder=5)
+
+    ax.set_xticklabels([f"Tier {t}" for t in tiers])
+    ax.set_xlabel("Driver Risk Tier", fontsize=11)
+    ax.set_ylabel("Claim Amount (€)", fontsize=11)
+    ax.set_title("Claim Amount Distribution by Driver Risk Tier", fontsize=12)
+    ax.legend(fontsize=9)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "06_claim_by_tier.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 7 – GLM coefficient forest plot (risk tier dummies)
+# ---------------------------------------------------------------------------
+
+def fig_glm_coefficients(lc_train):
+    result = _fit_glm(lc_train, _FULL_FORMULA, extra_cats=["driver_risk_tier"])
+    summary_df = result.summary2().tables[1]
+
+    # Keep only driver_risk_tier terms
+    tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
+
+    coefs = tier_rows["Coef."]
+    ci_low = tier_rows["[0.025"]
+    ci_high = tier_rows["0.975]"]
+    pvals = tier_rows["P>|z|"]
+
+    labels = [idx.replace("driver_risk_tier[T.", "Tier ").rstrip("]")
+              for idx in tier_rows.index]
+    y_pos = range(len(labels))
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    ax.axvline(0, color="#888888", linewidth=1, linestyle="--")
+
+    for i, (label, coef, lo, hi, pv) in enumerate(
+            zip(labels, coefs, ci_low, ci_high, pvals)):
+        color = sns.color_palette("pastel")[i % 6]
+        sig_marker = "●" if pv < 0.05 else "○"
+        ax.plot([lo, hi], [i, i], linewidth=2, color=color)
+        ax.plot(coef, i, "o", markersize=8, color=color,
+                markeredgecolor="#555555", markeredgewidth=0.8)
+        ax.text(hi + 0.01, i, f"{sig_marker} p={pv:.3f}",
+                va="center", fontsize=9)
+
+    ax.set_yticks(list(y_pos))
+    ax.set_yticklabels(labels, fontsize=10)
+    ax.set_xlabel("Log-scale Coefficient (Gamma-GLM)", fontsize=11)
+    ax.set_title(
+        "GLM Coefficients for Driver Risk Tier Dummies\n"
+        "(reference = Tier 1;  ● p < 0.05,  ○ not significant)",
+        fontsize=11,
+    )
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "07_glm_coefficients.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Figure 8 – Baseline vs final deviance
+# ---------------------------------------------------------------------------
+
+def fig_deviance_improvement(baseline_dev, final_dev):
+    labels = ["Baseline\n(no risk tier)", "New Model\n(with risk tier)"]
+    deviances = [baseline_dev, final_dev]
+    improvement = (baseline_dev - final_dev) / baseline_dev * 100
+
+    palette = sns.color_palette("pastel")
+    colors = [palette[0], palette[2]]
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    bars = ax.bar(labels, deviances, color=colors, edgecolor="#888888", width=0.4)
+    for bar, dev in zip(bars, deviances):
+        ax.text(bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.05,
+                f"{dev:.3f}", ha="center", va="bottom", fontsize=11,
+                fontweight="bold")
+
+    ax.annotate(
+        f"−{improvement:.1f}% deviance",
+        xy=(1, final_dev + 0.3),
+        xytext=(0.55, (baseline_dev + final_dev) / 2 + 0.3),
+        arrowprops=dict(arrowstyle="->", color="#226622", lw=1.5),
+        fontsize=11, color="#226622", fontweight="bold",
+    )
+
+    ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
+    ax.set_title("Model Performance Improvement\nfrom Adding Driver Risk Tier", fontsize=12)
+    ax.set_ylim(bottom=min(deviances) - 1.5)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "08_deviance_improvement.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 9 – Predicted vs actual (baseline vs new model)
+# ---------------------------------------------------------------------------
+
+def fig_predicted_vs_actual(lc_train):
+    result_base = _fit_glm(lc_train, _BASE_FORMULA)
+    result_new = _fit_glm(lc_train, _FULL_FORMULA, extra_cats=["driver_risk_tier"])
+
+    actual = lc_train["claim_amount"].values
+    pred_base = result_base.fittedvalues.values
+    pred_new = result_new.fittedvalues.values
+
+    palette = sns.color_palette("pastel")
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+    lim = (actual.min() * 0.9, actual.max() * 1.05)
+
+    for ax, pred, title, color in zip(
+        axes,
+        [pred_base, pred_new],
+        ["Baseline Model (no risk tier)", "New Model (with risk tier)"],
+        [palette[0], palette[2]],
+    ):
+        ax.scatter(actual, pred, alpha=0.45, s=18, color=color,
+                   edgecolors="none")
+        ax.plot(lim, lim, "--", color="#888888", linewidth=1.2, label="Perfect fit")
+        # Correlation
+        corr = np.corrcoef(actual, pred)[0, 1]
+        ax.text(0.05, 0.92, f"r = {corr:.3f}", transform=ax.transAxes,
+                fontsize=10, color="#333333")
+        ax.set_xlim(lim)
+        ax.set_ylim(lim)
+        ax.set_xlabel("Actual Claim Amount (€)", fontsize=10)
+        ax.set_ylabel("Predicted Claim Amount (€)", fontsize=10)
+        ax.set_title(title, fontsize=11)
+        ax.legend(fontsize=9)
+
+    fig.suptitle("Predicted vs. Actual Claim Amounts (Training Set)", fontsize=12,
+                 fontweight="bold")
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "09_predicted_vs_actual.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    print("Loading data...")
+    lc_train = load_train()
+    telem = load_telematics()
+
+    print("Building PCA space...")
+    features_df, X_pca, pca, _ = build_pca_space(telem, lc_train)
+
+    print("Generating figures...")
+
+    fig_pipeline_overview()
+    fig_pca_explained_variance(pca)
+    fig_pca_scatter(features_df, X_pca, lc_train)
+    baseline_dev = fig_model_selection(features_df, X_pca, lc_train)
+    fig_tier_distribution(lc_train)
+    fig_claim_by_tier(lc_train)
+    result_new = fig_glm_coefficients(lc_train)
+    fig_deviance_improvement(baseline_dev, result_new.deviance)
+    fig_predicted_vs_actual(lc_train)
+
+    print(f"\nAll figures saved to {REPORT_DIR}/")
+
+
+if __name__ == "__main__":
+    main()
