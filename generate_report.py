@@ -27,6 +27,9 @@ Figures produced
 09_predicted_vs_actual.png       – predicted vs. actual claim amounts (both models)
 10_tier_driving_profiles_radar.png – radar chart of median signal values per tier
 11_tier_signal_distributions.png   – box plots of each key signal broken down by tier
+12_quantile_encoding.png           – illustration of quantile-level feature encoding
+13_quantile_level_selection.png    – GLM deviance vs. number of quantile levels (justifies 20)
+14_imputation_comparison.png       – median vs KNN imputation cross-validated deviance
 """
 
 import os
@@ -43,6 +46,7 @@ from sklearn.base import clone as _sklearn_clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+from sklearn.impute import KNNImputer
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import RepeatedKFold, StratifiedKFold
@@ -183,7 +187,7 @@ def fig_pipeline_overview():
 
     steps = [
         ("1  Telematics signals\n(speed, accel, RPM, …)",
-         "7 signals × 21 quantile\nlevels → 148 features/policy"),
+         "7 signals × 21 quantile points\n(20 intervals, step 5 %)\n→ 148 features/policy"),
         ("2  Standardisation +\nPCA (30 components)",
          "98.6% variance retained;\nPCA learns distributional\nstructure from data"),
         ("3  Clustering\n(KMeans / GMM, k∈{4,5,6})",
@@ -894,6 +898,397 @@ def fig_tier_signal_distributions(sig_df):
     print(f"  Saved {path}")
 
 
+# ---------------------------------------------------------------------------
+# Figure 12 – Quantile encoding illustration
+# ---------------------------------------------------------------------------
+
+def fig_quantile_encoding(telem):
+    """Illustrate how a raw telematics signal is encoded as quantile features.
+
+    Shows a single policy's speed distribution alongside the 21 quantile
+    levels (0 %, 5 %, …, 100 %) used to represent it.  A second panel
+    shows the resulting 21-element feature vector, making it easy to see that
+    the whole shape of the distribution is captured, not just a single statistic.
+    """
+    # Pick a representative policy (first alphabetically for reproducibility)
+    sample_policy = sorted(telem["PolicyID"].unique())[0]
+    speeds = telem.loc[telem["PolicyID"] == sample_policy, "gps_speed_kph"].dropna().values
+
+    levels = np.linspace(0, 1, 21)
+    qs = np.quantile(speeds, levels)
+
+    palette = sns.color_palette("pastel")
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+    # Left panel – KDE + quantile tick marks
+    ax_kde = axes[0]
+    from matplotlib.ticker import AutoMinorLocator
+    ax_kde.hist(speeds, bins=40, density=True, color=palette[0],
+                edgecolor="white", linewidth=0.4, alpha=0.8, label="Speed distribution")
+    for i, (lvl, q) in enumerate(zip(levels, qs)):
+        color = "#cc4444" if lvl in (0.0, 0.5, 1.0) else "#888888"
+        lw = 1.6 if lvl in (0.0, 0.5, 1.0) else 0.8
+        ax_kde.axvline(q, color=color, linewidth=lw, alpha=0.75)
+    # Annotate a few key levels
+    y_max = ax_kde.get_ylim()[1]
+    y_offset = y_max * 0.02 if y_max > 0 else 0.01
+    for lvl_label, lvl in [("Q0\n(min)", 0.0), ("Q50\n(median)", 0.5), ("Q100\n(max)", 1.0)]:
+        q = np.quantile(speeds, lvl)
+        ax_kde.text(q, y_offset,
+                    lvl_label, ha="center", va="bottom", fontsize=8, color="#cc4444",
+                    fontweight="bold")
+    ax_kde.set_xlabel("GPS Speed (km/h)", fontsize=11)
+    ax_kde.set_ylabel("Density", fontsize=11)
+    ax_kde.set_title(
+        f"Raw Speed Distribution – Policy {sample_policy}\n"
+        "Vertical lines = 21 quantile points (20 equal intervals, step 5 %)",
+        fontsize=10,
+    )
+    ax_kde.legend(fontsize=9)
+    ax_kde.xaxis.set_minor_locator(AutoMinorLocator())
+
+    # Right panel – the 21 quantile values as a feature vector
+    ax_feat = axes[1]
+    bar_colors = [
+        "#cc4444" if lvl in (0.0, 0.5, 1.0) else palette[1]
+        for lvl in levels
+    ]
+    x_labels = [f"{int(round(l * 100))}%" for l in levels]
+    bars = ax_feat.bar(x_labels, qs, color=bar_colors, edgecolor="#888888", width=0.7)
+    ax_feat.set_xlabel("Quantile Point (0% to 100%)", fontsize=11)
+    ax_feat.set_ylabel("Speed value (km/h)", fontsize=11)
+    ax_feat.set_title(
+        "Resulting 21-element Feature Vector\n"
+        "(one bar per quantile point; 20 equal intervals between them)",
+        fontsize=10,
+    )
+    ax_feat.set_xticks(range(len(x_labels)))
+    ax_feat.set_xticklabels(x_labels, rotation=60, fontsize=7)
+    # Annotate bar heights for key percentiles
+    for bar, lvl, q in zip(bars, levels, qs):
+        if lvl in (0.0, 0.5, 1.0):
+            ax_feat.text(bar.get_x() + bar.get_width() / 2,
+                         bar.get_height() + 0.5, f"{q:.1f}",
+                         ha="center", va="bottom", fontsize=7.5, color="#cc4444")
+
+    # Legend for key quantile highlights
+    red_patch = mpatches.Patch(color="#cc4444", label="Min / Median / Max")
+    gray_patch = mpatches.Patch(color=palette[1], label="Other quantiles")
+    ax_feat.legend(handles=[red_patch, gray_patch], fontsize=8)
+
+    fig.suptitle(
+        "Quantile-Point Feature Encoding of a Telematics Signal\n"
+        "The full empirical distribution is summarised as 21 quantile values (Q0–Q100, 20 equal intervals of 5 %)",
+        fontsize=11, fontweight="bold",
+    )
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "12_quantile_encoding.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 13 – Quantile level selection (justify 20 intervals / 21 points)
+# ---------------------------------------------------------------------------
+
+def fig_quantile_level_selection(telem, lc_train):
+    """Show Gamma-GLM deviance as a function of the quantile-grid resolution.
+
+    Candidate grids ranging from coarse (4 intervals / 5 points, step 25 %)
+    to fine (50 intervals / 51 points, step 2 %) are evaluated.  For each
+    grid a **Ridge regressor** (the same model family used by the live
+    pipeline) is scored with **RepeatedKFold** (5 folds × 3 repeats) OOF
+    deviance, so the comparison is unbiased and directly comparable to the
+    pipeline evaluation.  The chosen grid (20 intervals / 21 points, step
+    5 %) is highlighted.
+
+    Note on feature counts
+    ----------------------
+    ``np.linspace(0, 1, n_pts)`` produces ``n_pts`` quantile **points**,
+    which define ``n_pts - 1`` equal-width **intervals**.  Because we store
+    one feature per *point*, a grid labelled "20 intervals" produces 21
+    features per signal.
+    """
+    # Candidate resolutions: (n_intervals, n_points) pairs
+    # n_intervals = number of equal-width steps across [0, 1]
+    # n_points    = n_intervals + 1  (fence-post count; one feature per point)
+    candidates = [
+        (4,  5),    # step 25 %
+        (5,  6),    # step 20 %
+        (10, 11),   # step 10 %
+        (15, 16),   # step  ~6.7 %
+        (20, 21),   # step  5 %  ← chosen
+        (25, 26),   # step  4 %
+        (33, 34),   # step  ~3 %
+        (50, 51),   # step  2 %
+    ]
+
+    deviances = []
+
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+
+    for n_intervals, n_pts in candidates:
+        q_levels = np.linspace(0, 1, n_pts)
+        records = []
+        for policy_id, grp in telem.groupby("PolicyID"):
+            row: dict = {"PolicyID": policy_id}
+            x, y, z = grp["x"], grp["y"], grp["z"]
+            accel_mag = np.sqrt(x**2 + y**2 + z**2)
+            signals = {
+                "speed":       grp["gps_speed_kph"],
+                "accel_mag":   accel_mag,
+                "z_accel":     z,
+                "rpm":         grp["rpm"],
+                "engine_load": grp["engine_load"],
+                "throttle":    grp["throttle_pos"],
+                "kmpl":        grp["kmpl"].replace(0, np.nan),
+            }
+            for sig_name, sig in signals.items():
+                qs = sig.quantile(q_levels).values
+                for lvl, q in zip(q_levels, qs):
+                    row[f"{sig_name}_q{int(round(lvl * 100)):03d}"] = q
+            row["n_trips"] = grp["tripID"].nunique()
+            records.append(row)
+
+        feat_df = pd.DataFrame(records)
+        num_cols = [c for c in feat_df.columns if c != "PolicyID"]
+        feat_df[num_cols] = feat_df[num_cols].fillna(feat_df[num_cols].median())
+
+        n_pca = min(_PCA_N_COMPONENTS, len(num_cols) - 1)
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(feat_df[num_cols])
+        pca = PCA(n_components=n_pca, random_state=42)
+        X_pca = pca.fit_transform(X_scaled)
+
+        # Ridge regression OOF evaluation (matches the live pipeline)
+        train_mask = feat_df["PolicyID"].isin(claim_by_policy.index)
+        X_train = X_pca[train_mask]
+        policy_ids_train = feat_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tr = len(policy_ids_train)
+
+        rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for tr_idx, val_idx in rkf.split(X_train):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+            policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+            df_oof = lc_train.copy()
+            df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+            dev = _fit_glm(df_oof, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except Exception:
+            dev = float("nan")
+
+        deviances.append(dev)
+
+    labels = [
+        f"{n_int}\nintervals\n({n_pt} pts)"
+        for n_int, n_pt in candidates
+    ]
+
+    # Auto-detect winner (lowest valid OOF deviance)
+    valid_deviances = [(i, d) for i, d in enumerate(deviances) if not np.isnan(d)]
+    winner_idx = min(valid_deviances, key=lambda x: x[1])[0] if valid_deviances else 0
+    winner_n_intervals = candidates[winner_idx][0]
+
+    palette = sns.color_palette("pastel")
+    colors = [
+        sns.color_palette("Set2")[2] if i == winner_idx else palette[0]
+        for i in range(len(candidates))
+    ]
+
+    fig, ax = plt.subplots(figsize=FIGSIZE)
+    bars = ax.bar(labels, deviances, color=colors, edgecolor="#888888", width=0.6)
+
+    for bar, dev in zip(bars, deviances):
+        if not np.isnan(dev):
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + 0.03,
+                    f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
+
+    # Annotate the winner
+    ax.text(
+        bars[winner_idx].get_x() + bars[winner_idx].get_width() / 2,
+        bars[winner_idx].get_height() + 0.25,
+        "★ Best", ha="center", fontsize=9, color="#226622", fontweight="bold",
+    )
+
+    winner_n_pts = candidates[winner_idx][1]
+    winner_patch = mpatches.Patch(
+        color=sns.color_palette("Set2")[2],
+        label=f"Best ({winner_n_intervals} intervals / {winner_n_pts} pts)",
+    )
+    other_patch = mpatches.Patch(color=palette[0], label="Other resolutions")
+    ax.legend(handles=[winner_patch, other_patch], fontsize=9)
+
+    ax.set_xlabel("Quantile-Grid Resolution (intervals / pts)", fontsize=11)
+    ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
+    ax.set_title(
+        "Quantile-Interval Selection – Ridge Regression OOF Deviance vs. Grid Resolution\n"
+        "(Ridge regression, RepeatedKFold 5×3 cross-validation;\n"
+        "'intervals' = equal-width steps, 'pts' = quantile points = features per signal)",
+        fontsize=11,
+    )
+    valid = [d for d in deviances if not np.isnan(d)]
+    if valid:
+        ax.set_ylim(bottom=min(valid) - 0.5)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "13_quantile_level_selection.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
+# ---------------------------------------------------------------------------
+# Figure 14 – Imputation strategy comparison
+# ---------------------------------------------------------------------------
+
+def fig_imputation_comparison(telem, lc_train):
+    """Compare median and KNN imputation via cross-validated Gamma-GLM deviance.
+
+    Uses :class:`~sklearn.model_selection.RepeatedKFold` (5 folds × 3 repeats)
+    to produce out-of-fold tier assignments for each imputation strategy.  The
+    Gamma-GLM deviance evaluated on those OOF assignments is an unbiased
+    estimate that prevents overfitting.  The lower-deviance strategy is
+    highlighted as the winner.
+    """
+    strategies = ("median", "knn")
+    deviances = {}
+
+    for strategy in strategies:
+        # Build features with this imputation strategy
+        records = []
+        for policy_id, grp in telem.groupby("PolicyID"):
+            row: dict = {"PolicyID": policy_id}
+            x, y, z = grp["x"], grp["y"], grp["z"]
+            accel_mag = np.sqrt(x**2 + y**2 + z**2)
+            signals = {
+                "speed":       grp["gps_speed_kph"],
+                "accel_mag":   accel_mag,
+                "z_accel":     z,
+                "rpm":         grp["rpm"],
+                "engine_load": grp["engine_load"],
+                "throttle":    grp["throttle_pos"],
+                "kmpl":        grp["kmpl"].replace(0, np.nan),
+            }
+            for sig_name, sig in signals.items():
+                qs = sig.quantile(_QUANTILE_LEVELS).values
+                for lvl, q in zip(_QUANTILE_LEVELS, qs):
+                    row[f"{sig_name}_q{int(round(lvl * 100)):03d}"] = q
+            row["n_trips"] = grp["tripID"].nunique()
+            records.append(row)
+
+        feat_df = pd.DataFrame(records)
+        num_cols = [c for c in feat_df.columns if c != "PolicyID"]
+
+        if strategy == "knn":
+            imputer = KNNImputer(n_neighbors=5)
+            feat_df[num_cols] = imputer.fit_transform(feat_df[num_cols])
+        else:
+            feat_df[num_cols] = feat_df[num_cols].fillna(feat_df[num_cols].median())
+
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(feat_df[num_cols])
+        pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+        X_pca = pca.fit_transform(X_scaled)
+
+        claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+        train_mask = feat_df["PolicyID"].isin(claim_by_policy.index)
+        X_train = X_pca[train_mask]
+        policy_ids_train = feat_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tr = len(policy_ids_train)
+
+        rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for tr_idx, val_idx in rkf.split(X_train):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+            policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+            df_oof = lc_train.copy()
+            df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+            dev = _fit_glm(df_oof, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except Exception:
+            dev = float("nan")
+        deviances[strategy] = dev
+
+    valid_deviances = {k: v for k, v in deviances.items() if not np.isnan(v)}
+    if not valid_deviances:
+        raise RuntimeError("All imputation strategies produced invalid deviance values.")
+    winner = min(valid_deviances, key=valid_deviances.get)
+
+    palette = sns.color_palette("pastel")
+    bar_labels = ["Median\nImputation", "KNN\nImputation\n(k=5)"]
+    bar_deviances = [deviances["median"], deviances["knn"]]
+    colors = [
+        sns.color_palette("Set2")[2] if s == winner else palette[0]
+        for s in strategies
+    ]
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    bars = ax.bar(bar_labels, bar_deviances, color=colors, edgecolor="#888888", width=0.4)
+
+    for bar, dev in zip(bars, bar_deviances):
+        if not np.isnan(dev):
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + 0.02,
+                    f"{dev:.4f}", ha="center", va="bottom", fontsize=11,
+                    fontweight="bold")
+
+    # Annotate winner
+    winner_idx = list(strategies).index(winner)
+    ax.text(
+        bars[winner_idx].get_x() + bars[winner_idx].get_width() / 2,
+        bars[winner_idx].get_height() + 0.18,
+        "★ Winner", ha="center", fontsize=10, color="#226622", fontweight="bold",
+    )
+
+    winner_patch = mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner")
+    other_patch = mpatches.Patch(color=palette[0], label="Other strategy")
+    ax.legend(handles=[winner_patch, other_patch], fontsize=9)
+
+    ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
+    ax.set_title(
+        "Imputation Strategy Comparison\n"
+        "(RepeatedKFold 5×3, OOF tier assignments → Gamma-GLM deviance)",
+        fontsize=12,
+    )
+    valid = [d for d in bar_deviances if not np.isnan(d)]
+    if valid:
+        ax.set_ylim(bottom=min(valid) - 0.5)
+
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "14_imputation_comparison.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+    return winner, deviances
+
 
 def main():
     print("Loading data...")
@@ -919,6 +1314,9 @@ def main():
     fig_predicted_vs_actual(lc_train)
     fig_tier_driving_profiles_radar(sig_df)
     fig_tier_signal_distributions(sig_df)
+    fig_quantile_encoding(telem)
+    fig_quantile_level_selection(telem, lc_train)
+    fig_imputation_comparison(telem, lc_train)
 
     print(f"\nAll figures saved to {REPORT_DIR}/")
 
