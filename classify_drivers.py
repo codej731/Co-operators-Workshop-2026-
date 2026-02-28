@@ -83,6 +83,7 @@ from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
+from sklearn.impute import KNNImputer
 from sklearn.model_selection import (
     RepeatedKFold,
     StratifiedKFold,
@@ -156,7 +157,10 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
 # Feature engineering
 # ---------------------------------------------------------------------------
 
-def engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
+def engineer_features(
+    telem: pd.DataFrame,
+    impute: str = "median",
+) -> pd.DataFrame:
     """Return a per-policy feature matrix using full empirical distributions.
 
     For each telematics signal, the complete distribution is captured via an
@@ -175,6 +179,19 @@ def engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
       - kmpl (0 values treated as missing)
 
     Plus a scalar trip-count feature.
+
+    Parameters
+    ----------
+    telem:
+        Raw telematics DataFrame.
+    impute:
+        Strategy for filling missing values after feature construction.
+        ``"median"`` fills each column with its column median (default).
+        ``"knn"`` uses :class:`~sklearn.impute.KNNImputer` (k=5) which
+        borrows information from the 5 nearest policies in feature space.
+        k=5 is the sklearn default and a well-established starting point
+        that balances variance reduction (more neighbours) against potential
+        bias from dissimilar policies (fewer neighbours).
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
@@ -202,10 +219,98 @@ def engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
         records.append(row)
 
     features = pd.DataFrame(records)
-    # Impute any NaNs (e.g. from kmpl) with column medians
     num_cols = [c for c in features.columns if c != "PolicyID"]
-    features[num_cols] = features[num_cols].fillna(features[num_cols].median())
+
+    if impute == "knn":
+        imputer = KNNImputer(n_neighbors=5)
+        features[num_cols] = imputer.fit_transform(features[num_cols])
+    else:
+        # Default: median imputation
+        features[num_cols] = features[num_cols].fillna(features[num_cols].median())
+
     return features
+
+
+def compare_imputation(
+    telem: pd.DataFrame,
+    lc_train: pd.DataFrame,
+    n_splits: int = 5,
+    n_repeats: int = 3,
+) -> dict:
+    """Compare median vs KNN imputation via cross-validated GLM deviance.
+
+    Uses :class:`~sklearn.model_selection.RepeatedKFold` on the 105 training
+    policies to produce out-of-fold (OOF) tier assignments for each imputation
+    strategy.  Gamma-GLM deviance is computed on the OOF assignments so the
+    comparison is unbiased (no in-sample inflation).
+
+    Parameters
+    ----------
+    telem:
+        Raw telematics records.
+    lc_train:
+        Training loss-cost data with ``PolicyID`` and ``claim_amount``.
+    n_splits, n_repeats:
+        Fold count and repeat count for ``RepeatedKFold``.
+
+    Returns
+    -------
+    dict
+        ``{"median": deviance_median, "knn": deviance_knn,
+           "winner": "median" | "knn"}``
+    """
+    results = {}
+    for strategy in ("median", "knn"):
+        features_df = engineer_features(telem, impute=strategy)
+        feat_cols = [c for c in features_df.columns if c != "PolicyID"]
+
+        scaler = StandardScaler()
+        X_scaled = scaler.fit_transform(features_df[feat_cols])
+        pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+        X_pca = pca.fit_transform(X_scaled)
+
+        claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+        train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+        X_train = X_pca[train_mask]
+        policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+        claims_train = claim_by_policy.loc[policy_ids_train].values
+        n_tr = len(policy_ids_train)
+
+        rkf = RepeatedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=42)
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for tr_idx, val_idx in rkf.split(X_train):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+
+        n_tiers = 6
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+        except ValueError:
+            results[strategy] = float("inf")
+            continue
+
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        try:
+            dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        except Exception:
+            dev = float("inf")
+        results[strategy] = dev
+
+    valid = {k: v for k, v in results.items() if v < float("inf")}
+    if not valid:
+        raise RuntimeError("All imputation strategies produced invalid (inf) deviance values.")
+    winner = min(valid, key=valid.get)
+    results["winner"] = winner
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -584,8 +689,24 @@ def run_classification():
     print("Loading telematics data...")
     telem = load_telematics()
 
-    print("Engineering per-policy features...")
-    features_df = engineer_features(telem)
+    print("Loading LC data...")
+    lc_train = load_train()
+    lc_test = load_test()
+
+    # ------------------------------------------------------------------
+    # Select imputation strategy via cross-validated GLM deviance
+    # ------------------------------------------------------------------
+    print("\nComparing imputation strategies (median vs KNN)...")
+    imputation_results = compare_imputation(telem, lc_train)
+    winner_impute = imputation_results["winner"]
+    print(
+        f"  Median imputation CV deviance : {imputation_results['median']:.4f}\n"
+        f"  KNN imputation   CV deviance : {imputation_results['knn']:.4f}\n"
+        f"  → Using '{winner_impute}' imputation for final pipeline."
+    )
+
+    print(f"\nEngineering per-policy features (impute='{winner_impute}')...")
+    features_df = engineer_features(telem, impute=winner_impute)
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
 
     # Standardise the quantile-distribution feature matrix
@@ -602,10 +723,6 @@ def run_classification():
         f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
     )
-
-    print("Loading LC data...")
-    lc_train = load_train()
-    lc_test = load_test()
 
     # ------------------------------------------------------------------
     # Model comparison: KMeans vs GaussianMixture × k ∈ {4, 5, 6}
