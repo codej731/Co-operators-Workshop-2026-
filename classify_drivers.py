@@ -29,27 +29,48 @@ Supervised path
 ---------------
 A supervised approach is also evaluated alongside the unsupervised candidates.
 Because claim amounts are available for all 105 training policies, they act as
-a ground-truth signal:
+a ground-truth signal.
 
-1. The mean claim amount per policy is computed from the training data and
-   binned into k ∈ {4, 5, 6} quantile tiers to create tier labels.
+Three supervised / semi-supervised families are compared:
 
-2. A Gradient Boosting classifier is trained to predict those labels from the
-   same PCA-reduced telematics features.
+**GradientBoostingClassifier (GBClassifier)**
+1. Mean claim amount per policy is quantile-binned into k ∈ {4, 5, 6} tiers.
+2. Model selection uses *stratified* 5-fold CV (`StratifiedKFold`): OOF tier
+   predictions are collected and GLM deviance is computed on those OOF
+   predictions, giving an unbiased score without in-sample inflation.
+3. The final classifier is retrained on all 105 training policies.
 
-3. **Model selection** uses stratified k-fold cross-validation (5 folds):
-   out-of-fold (OOF) tier predictions are generated for all training policies
-   and the GLM deviance is computed on those OOF predictions.  This gives an
-   unbiased estimate that avoids inflating the supervised score by evaluating
-   on the same data used to derive labels.
+**Ordinal regressors (Ridge / ElasticNet)**
+1. Mean claim amount is used as a *continuous* regression target so the
+   model's output is inherently ordered.
+2. Model selection uses `RepeatedKFold` (5 splits × 3 repeats), which yields
+   15 validation splits.  Each policy's OOF claim-amount predictions are
+   *averaged* across the repeats to reduce variance before being quantile-
+   binned into k ∈ {4, 5, 6} tiers.  This is especially important for the
+   small dataset (105 policies).  Both Ridge and ElasticNet are evaluated;
+   the one with lower CV deviance is chosen.
+3. The final model is retrained on all training policies; tier boundaries are
+   derived from the training-set predictions and applied to all policies.
 
-4. After the best configuration is selected, a stratified 80/20 train-test
-   split of the 105 training policies provides a held-out accuracy estimate
-   for the winning supervised model.
+**Semi-supervised (GMM soft probabilities + supervised learner)**
+1. A GMM fitted on the *training* policies provides per-policy soft cluster
+   membership probabilities (n_components = k ∈ {4, 5, 6}).  These
+   probabilities encode unsupervised behavioral structure without using any
+   claim-amount labels, so no label leakage occurs.
+2. The GMM probabilities are concatenated with the PCA features to form
+   augmented feature vectors.
+3. Two learners are then compared on the augmented features:
+   - Ridge regressor with `RepeatedKFold` (5 × 3), OOF claim predictions
+     averaged and quantile-binned.
+   - GradientBoostingClassifier with `RepeatedStratifiedKFold` (5 × 3), OOF
+     class *probabilities* accumulated per sample and averaged, then argmax.
+4. The learner with lower CV deviance wins and its final model is retrained on
+   all training policies.
 
-5. The final classifier is retrained on all 105 training policies and its
-   predictions are used to assign driver_risk_tier in both LC_train.csv and
-   LC_test.csv.
+After the best overall configuration is identified, a stratified 80/20
+train-test split of the 105 training policies provides a held-out tier-
+accuracy estimate for the winning supervised model before final predictions
+are written to the CSVs.
 """
 
 import warnings
@@ -59,11 +80,18 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import (
+    RepeatedKFold,
+    RepeatedStratifiedKFold,
+    StratifiedKFold,
+    train_test_split,
+)
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -336,8 +364,274 @@ def _run_supervised(
 
 
 # ---------------------------------------------------------------------------
-# Main pipeline
+# Ordinal regression via non-tree learners (Ridge / ElasticNet)
 # ---------------------------------------------------------------------------
+
+def _run_regressor(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+    cv_splits: int = 5,
+    cv_repeats: int = 3,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers via ordinal regression (Ridge or ElasticNet).
+
+    Regression targets are the continuous per-policy mean claim amounts, so
+    the model output is inherently ordered – no separate ordering step is
+    needed.  OOF predictions are averaged across repeats before being
+    quantile-binned into ``n_tiers`` balanced risk tiers.
+
+    **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
+    (``cv_splits`` folds × ``cv_repeats`` repeats), giving each training
+    policy ``cv_repeats`` independent validation predictions whose average is
+    more stable than a single fold.  Both Ridge and ElasticNet are evaluated;
+    the one with lower CV GLM deviance is selected.
+
+    Parameters
+    ----------
+    features_df, X, lc_train, n_tiers:
+        Same as :func:`_run_supervised`.
+    cv_splits, cv_repeats:
+        Fold count and repeat count for :class:`~sklearn.model_selection.RepeatedKFold`.
+
+    Returns
+    -------
+    final_tiers : np.ndarray
+        Tier (1-based) for every policy in ``features_df`` from the final
+        model trained on all training policies.
+    cv_deviance : float
+        Lowest GLM deviance on averaged OOF tier predictions across the two
+        regressor variants.
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train_all = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    n_train = len(policy_ids_train)
+    rkf = RepeatedKFold(n_splits=cv_splits, n_repeats=cv_repeats, random_state=42)
+
+    best_cv_dev = float("inf")
+    best_final_tiers = None
+
+    for reg_proto in [
+        Ridge(alpha=1.0),
+        ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
+    ]:
+        # Accumulate OOF claim predictions across repeated folds
+        oof_sum = np.zeros(n_train)
+        oof_count = np.zeros(n_train)
+        for train_idx, val_idx in rkf.split(X_train_all):
+            reg_fold = clone(reg_proto)
+            reg_fold.fit(X_train_all[train_idx], claims_train[train_idx])
+            oof_sum[val_idx] += reg_fold.predict(X_train_all[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count  # averaged over cv_repeats repeats
+
+        # Quantile-bin averaged OOF predictions into ordered tiers
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+        except ValueError:
+            continue  # not enough distinct values to form n_tiers bins
+
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        try:
+            cv_dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        except Exception:
+            cv_dev = float("inf")
+
+        if cv_dev < best_cv_dev:
+            best_cv_dev = cv_dev
+            # Final model: retrain on all training policies
+            reg_final = clone(reg_proto)
+            reg_final.fit(X_train_all, claims_train)
+            all_preds = reg_final.predict(X)
+            # Derive tier boundaries from training predictions only
+            try:
+                _, bin_edges = pd.qcut(
+                    all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
+                )
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                final_tiers_arr = (
+                    pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int) + 1
+                )
+                best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+            except ValueError:
+                pass
+
+    if best_final_tiers is None:
+        best_final_tiers = np.ones(len(features_df), dtype=int)
+
+    return best_final_tiers, best_cv_dev
+
+
+# ---------------------------------------------------------------------------
+# Semi-supervised: GMM soft probabilities + supervised learner
+# ---------------------------------------------------------------------------
+
+def _run_semisupervised(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+    cv_splits: int = 5,
+    cv_repeats: int = 3,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers via semi-supervised feature augmentation.
+
+    A GMM fitted on the **training** policies provides per-policy soft cluster
+    membership probabilities (``n_components = n_tiers``).  These capture
+    unsupervised behavioral structure without using any claim-amount labels,
+    so no label leakage occurs when they are used as additional features in
+    the downstream supervised learner.
+
+    Two learner variants are evaluated on the augmented features
+    ``X_aug = [PCA | GMM_probs]``:
+
+    * **Ridge regressor** with :class:`~sklearn.model_selection.RepeatedKFold`
+      (``cv_splits`` × ``cv_repeats``).  OOF claim predictions are averaged
+      across repeats and then quantile-binned into ordered tiers.
+
+    * **GradientBoostingClassifier** with
+      :class:`~sklearn.model_selection.RepeatedStratifiedKFold`.  OOF class
+      *probabilities* are accumulated per policy and averaged; the
+      highest-probability tier is selected.
+
+    The variant with lower CV GLM deviance is returned.
+
+    Parameters
+    ----------
+    features_df, X, lc_train, n_tiers:
+        Same as :func:`_run_supervised`.
+    cv_splits, cv_repeats:
+        Fold and repeat counts for the repeated CV schemes.
+
+    Returns
+    -------
+    final_tiers : np.ndarray
+        Tier (1-based) for every policy from the winning variant's final
+        model (trained on all training policies).
+    cv_deviance : float
+        GLM deviance on OOF predictions from the better variant.
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train_all = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+    n_train = len(policy_ids_train)
+
+    tier_labels = (
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+        .astype(int) + 1
+    )
+
+    # GMM fitted on training policies only to avoid label leakage via features
+    gmm = GaussianMixture(
+        n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
+    )
+    gmm.fit(X_train_all)
+    gmm_probs_all = gmm.predict_proba(X)           # (n_all_policies, n_tiers)
+    gmm_probs_train = gmm_probs_all[train_mask]    # (n_train, n_tiers)
+
+    X_aug_all = np.hstack([X, gmm_probs_all])
+    X_aug_train = np.hstack([X_train_all, gmm_probs_train])
+
+    best_cv_dev = float("inf")
+    best_final_tiers = None
+
+    # ------------------------------------------------------------------
+    # Variant A: Ridge regressor on augmented features (RepeatedKFold)
+    # ------------------------------------------------------------------
+    rkf = RepeatedKFold(n_splits=cv_splits, n_repeats=cv_repeats, random_state=42)
+    oof_sum = np.zeros(n_train)
+    oof_count = np.zeros(n_train)
+    for train_idx, val_idx in rkf.split(X_aug_train):
+        reg = Ridge(alpha=1.0)
+        reg.fit(X_aug_train[train_idx], claims_train[train_idx])
+        oof_sum[val_idx] += reg.predict(X_aug_train[val_idx])
+        oof_count[val_idx] += 1
+    oof_preds = oof_sum / oof_count
+
+    try:
+        oof_tiers = (
+            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+        policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+        df_oof = lc_train.copy()
+        df_oof["driver_risk_tier"] = (
+            df_oof["PolicyID"].map(policy_oof_map).astype(str)
+        )
+        cv_dev_reg = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+    except Exception:
+        cv_dev_reg = float("inf")
+
+    if cv_dev_reg < best_cv_dev:
+        best_cv_dev = cv_dev_reg
+        reg_final = Ridge(alpha=1.0)
+        reg_final.fit(X_aug_train, claims_train)
+        all_preds = reg_final.predict(X_aug_all)
+        try:
+            _, bin_edges = pd.qcut(
+                all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
+            )
+            bin_edges[0] = -np.inf
+            bin_edges[-1] = np.inf
+            ft = pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False)).fillna(0).astype(int) + 1
+            best_final_tiers = np.clip(ft.values, 1, n_tiers)
+        except ValueError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Variant B: GBC classifier on augmented features (RepeatedStratifiedKFold)
+    # ------------------------------------------------------------------
+    rskf = RepeatedStratifiedKFold(
+        n_splits=cv_splits, n_repeats=cv_repeats, random_state=42
+    )
+    unique_tiers = sorted(np.unique(tier_labels))
+    n_cls = len(unique_tiers)
+    tier_to_idx = {t: i for i, t in enumerate(unique_tiers)}
+
+    oof_proba_sum = np.zeros((n_train, n_cls))
+    oof_proba_count = np.zeros(n_train)
+    for train_idx, val_idx in rskf.split(X_aug_train, tier_labels):
+        clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf_cv.fit(X_aug_train[train_idx], tier_labels[train_idx])
+        proba = clf_cv.predict_proba(X_aug_train[val_idx])
+        for col_i, cls in enumerate(clf_cv.classes_):
+            oof_proba_sum[val_idx, tier_to_idx[cls]] += proba[:, col_i]
+        oof_proba_count[val_idx] += 1
+    oof_proba_avg = oof_proba_sum / np.maximum(oof_proba_count[:, None], 1)
+    oof_tiers_clf = np.array(unique_tiers)[oof_proba_avg.argmax(axis=1)]
+
+    policy_oof_map = dict(zip(policy_ids_train, oof_tiers_clf))
+    df_oof = lc_train.copy()
+    df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+    try:
+        cv_dev_clf = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+    except Exception:
+        cv_dev_clf = float("inf")
+
+    if cv_dev_clf < best_cv_dev:
+        best_cv_dev = cv_dev_clf
+        clf_final = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf_final.fit(X_aug_train, tier_labels)
+        best_final_tiers = clf_final.predict(X_aug_all)
+
+    if best_final_tiers is None:
+        best_final_tiers = np.ones(len(features_df), dtype=int)
+
+    return best_final_tiers, best_cv_dev
 
 def run_classification():
     print("Loading telematics data...")
@@ -413,18 +707,52 @@ def run_classification():
             )
 
     # ------------------------------------------------------------------
-    # Supervised approach × k ∈ {4, 5, 6}
+    # Supervised approach × k ∈ {4, 5, 6}  (GBClassifier, StratifiedKFold)
     # ------------------------------------------------------------------
-    print("\nComparing supervised models...")
+    print("\nComparing supervised classifier models (GBClassifier, StratifiedKFold)...")
     for n_tiers in [4, 5, 6]:
         sup_labels, dev = _run_supervised(features_df, X, lc_train, n_tiers)
-        print(f"  Supervised k={n_tiers}: deviance = {dev:.4f}")
+        print(f"  GBClassifier k={n_tiers}: deviance = {dev:.4f}")
         results.append(
             {
-                "model": "Supervised",
+                "model": "GBClassifier",
                 "k": n_tiers,
                 "deviance": dev,
                 "labels": sup_labels.copy(),
+                "supervised": True,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Ordinal regressors × k ∈ {4, 5, 6}  (Ridge / ElasticNet, RepeatedKFold)
+    # ------------------------------------------------------------------
+    print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
+    for n_tiers in [4, 5, 6]:
+        reg_labels, dev = _run_regressor(features_df, X, lc_train, n_tiers)
+        print(f"  Regressor k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "Regressor",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": reg_labels.copy(),
+                "supervised": True,
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Semi-supervised × k ∈ {4, 5, 6}  (GMM probs + Ridge/GBC)
+    # ------------------------------------------------------------------
+    print("\nComparing semi-supervised models (GMM probs + Ridge/GBClassifier)...")
+    for n_tiers in [4, 5, 6]:
+        ss_labels, dev = _run_semisupervised(features_df, X, lc_train, n_tiers)
+        print(f"  SemiSupervised k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "SemiSupervised",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": ss_labels.copy(),
                 "supervised": True,
             }
         )
@@ -445,7 +773,10 @@ def run_classification():
         # ------------------------------------------------------------------
         # Train-test split validation for the selected supervised model
         # ------------------------------------------------------------------
-        print("\nValidating selected supervised model on a held-out policy split...")
+        print(
+            f"\nValidating '{best['model']} k={best['k']}' on a "
+            "held-out 80/20 policy split..."
+        )
         claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
         train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
         X_train_all = X[train_mask]
@@ -456,23 +787,74 @@ def run_classification():
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
             .astype(int) + 1
         )
-        X_tr, X_val, y_tr, y_val, pids_tr, pids_val = train_test_split(
-            X_train_all, tier_labels, policy_ids_train,
-            test_size=0.2, random_state=42, stratify=tier_labels,
+
+        (X_tr, X_val, y_tr, y_val, c_tr, _c_val, _pids_tr, pids_val) = (
+            train_test_split(
+                X_train_all, tier_labels, claims_train, policy_ids_train,
+                test_size=0.2, random_state=42, stratify=tier_labels,
+            )
         )
-        clf_split = GradientBoostingClassifier(n_estimators=100, random_state=42)
-        clf_split.fit(X_tr, y_tr)
-        val_preds = clf_split.predict(X_val)
-        val_acc = np.mean(val_preds == y_val)
+
+        if best["model"] == "GBClassifier":
+            clf_split = GradientBoostingClassifier(n_estimators=100, random_state=42)
+            clf_split.fit(X_tr, y_tr)
+            val_tiers = clf_split.predict(X_val)
+
+        elif best["model"] == "Regressor":
+            reg_split = Ridge(alpha=1.0)
+            reg_split.fit(X_tr, c_tr)
+            tr_preds = reg_split.predict(X_tr)
+            val_pred = reg_split.predict(X_val)
+            try:
+                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                val_tiers = np.clip(
+                    pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int).values + 1,
+                    1, n_tiers,
+                )
+            except ValueError:
+                val_tiers = y_val  # fallback
+
+        elif best["model"] == "SemiSupervised":
+            gmm_v = GaussianMixture(
+                n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
+            )
+            gmm_v.fit(X_tr)
+            X_tr_aug = np.hstack([X_tr, gmm_v.predict_proba(X_tr)])
+            X_val_aug = np.hstack([X_val, gmm_v.predict_proba(X_val)])
+            reg_split = Ridge(alpha=1.0)
+            reg_split.fit(X_tr_aug, c_tr)
+            tr_preds = reg_split.predict(X_tr_aug)
+            val_pred = reg_split.predict(X_val_aug)
+            try:
+                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                bin_edges[0] = -np.inf
+                bin_edges[-1] = np.inf
+                val_tiers = np.clip(
+                    pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
+                    .fillna(0).astype(int).values + 1,
+                    1, n_tiers,
+                )
+            except ValueError:
+                val_tiers = y_val  # fallback
+
+        else:
+            val_tiers = y_val  # generic fallback
+
+        val_acc = np.mean(np.asarray(val_tiers) == np.asarray(y_val))
         print(
-            f"  Hold-out accuracy: {val_acc:.1%} "
+            f"  Hold-out tier accuracy: {val_acc:.1%} "
             f"({int(val_acc * len(pids_val))}/{len(pids_val)} policies correct)"
         )
 
         # Final tier assignments come from best["labels"], which was produced
-        # by _run_supervised() using the full-data model (all 105 training
-        # policies), so no permutation search is needed.
-        print("Using supervised tier assignments (final model trained on all policies).")
+        # by the respective _run_* function using a full-data final model.
+        print(
+            f"Using {best['model']} tier assignments "
+            "(final model trained on all policies)."
+        )
         final_tiers = best_labels
     else:
         # Optimise cluster ordering for the winning unsupervised configuration

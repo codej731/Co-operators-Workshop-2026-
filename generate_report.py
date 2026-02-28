@@ -39,11 +39,13 @@ import pandas as pd
 import seaborn as sns
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from sklearn.base import clone as _sklearn_clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import RepeatedKFold, RepeatedStratifiedKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -339,19 +341,23 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 dev = float("nan")
             model_deviances.append((f"{model_name}\nk={n_clusters}", dev))
 
-    # Supervised approach × k ∈ {4, 5, 6}: use 5-fold CV for unbiased deviance
+    # Shared training setup (used by all supervised / semi-supervised blocks)
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
     X_train = X_pca[train_mask]
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
+    n_tr = len(policy_ids_train)
 
+    # ------------------------------------------------------------------
+    # GBClassifier (StratifiedKFold 5-fold)
+    # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
         target_tiers = (
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
             .astype(int) + 1
         )
-        oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
+        oof_tiers = np.zeros(n_tr, dtype=int)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
         for train_idx, val_idx in skf.split(X_train, target_tiers):
             clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
@@ -365,39 +371,126 @@ def fig_model_selection(features_df, X_pca, lc_train):
                            extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
-        model_deviances.append((f"Supervised\nk={n_tiers}\n(CV)", dev))
+        model_deviances.append((f"GBClassifier\nk={n_tiers}\n(SKFold)", dev))
+
+    # ------------------------------------------------------------------
+    # Ordinal regressors: Ridge + ElasticNet (RepeatedKFold 5×3)
+    # ------------------------------------------------------------------
+    rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+    for n_tiers in [4, 5, 6]:
+        best_dev_reg = float("nan")
+        for reg_proto in [
+            Ridge(alpha=1.0),
+            ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
+        ]:
+            oof_sum = np.zeros(n_tr)
+            oof_count = np.zeros(n_tr)
+            for train_idx, val_idx in rkf.split(X_train):
+                reg_fold = _sklearn_clone(reg_proto)
+                reg_fold.fit(X_train[train_idx], claims_train[train_idx])
+                oof_sum[val_idx] += reg_fold.predict(X_train[val_idx])
+                oof_count[val_idx] += 1
+            oof_preds = oof_sum / oof_count
+            try:
+                oof_tiers = (
+                    pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                    .astype(int) + 1
+                )
+                policy_tier = dict(zip(policy_ids_train, oof_tiers))
+                df = lc_train.copy()
+                df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+                dev = _fit_glm(df, _FULL_FORMULA,
+                               extra_cats=["driver_risk_tier"]).deviance
+            except (np.linalg.LinAlgError, ValueError):
+                dev = float("nan")
+            if np.isnan(best_dev_reg) or (not np.isnan(dev) and dev < best_dev_reg):
+                best_dev_reg = dev
+        model_deviances.append((f"Regressor\nk={n_tiers}\n(RKFold)", best_dev_reg))
+
+    # ------------------------------------------------------------------
+    # Semi-supervised: GMM probs + Ridge (RepeatedKFold 5×3)
+    # ------------------------------------------------------------------
+    for n_tiers in [4, 5, 6]:
+        gmm_fig = GaussianMixture(
+            n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
+        )
+        gmm_fig.fit(X_train)
+        X_aug = np.hstack([X_train, gmm_fig.predict_proba(X_train)])
+
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for train_idx, val_idx in rkf.split(X_aug):
+            reg = Ridge(alpha=1.0)
+            reg.fit(X_aug[train_idx], claims_train[train_idx])
+            oof_sum[val_idx] += reg.predict(X_aug[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+            policy_tier = dict(zip(policy_ids_train, oof_tiers))
+            df = lc_train.copy()
+            df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+            dev = _fit_glm(df, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except (np.linalg.LinAlgError, ValueError):
+            dev = float("nan")
+        model_deviances.append((f"SemiSup\nk={n_tiers}\n(RKFold)", dev))
 
     labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
 
-    palette = sns.color_palette("pastel", len(labels_x))
-    # Highlight the winner
+    # Colour groups for readability
+    group_colors = (
+        ["#aec6e8"]                   # Baseline
+        + ["#ffb347"] * 3             # KMeans k=4,5,6
+        + ["#90ee90"] * 3             # GMM k=4,5,6
+        + ["#c0c0c0"] * 3             # GBClassifier k=4,5,6
+        + ["#c9b8d8"] * 3             # Regressor k=4,5,6
+        + ["#80cbc4"] * 3             # SemiSup k=4,5,6
+    )
     valid_deviances = [d for d in deviances if not np.isnan(d)]
     if not valid_deviances:
-        raise RuntimeError("All clustering configurations failed during model selection.")
+        raise RuntimeError("All configurations failed during model selection.")
     best_idx = deviances.index(min(valid_deviances))
-    colors = [palette[i] if i != best_idx else
-              sns.color_palette("Set2")[2]
-              for i in range(len(labels_x))]
+    colors = [
+        sns.color_palette("Set2")[2] if i == best_idx else group_colors[i]
+        for i in range(len(labels_x))
+    ]
 
-    fig, ax = plt.subplots(figsize=FIGSIZE)
-    bars = ax.bar(labels_x, deviances, color=colors, edgecolor="#888888", width=0.55)
+    fig, ax = plt.subplots(figsize=(18, 6))
+    bars = ax.bar(labels_x, deviances, color=colors, edgecolor="#888888", width=0.6)
     ax.axhline(baseline_dev, color="#cc4444", linestyle="--", linewidth=1.2,
                label=f"Baseline ({baseline_dev:.2f})")
 
     for bar, dev in zip(bars, deviances):
-        ax.text(bar.get_x() + bar.get_width() / 2,
-                bar.get_height() + 0.05,
-                f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
+        if not np.isnan(dev):
+            ax.text(bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() + 0.05,
+                    f"{dev:.2f}", ha="center", va="bottom", fontsize=7)
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
     ax.set_title(
         "Model Selection – GLM Deviance by Configuration\n"
-        "(Unsupervised Clustering vs Supervised; supervised bars use 5-fold CV)",
+        "(Unsupervised · GBClassifier SKFold · Regressor RKFold · Semi-supervised RKFold)",
         fontsize=12,
     )
     ax.legend(fontsize=9)
-    ax.set_ylim(bottom=min(d for d in deviances if not np.isnan(d)) - 1)
+    ax.set_ylim(bottom=min(valid_deviances) - 1)
+
+    # Legend patches for model groups
+    legend_patches = [
+        mpatches.Patch(color="#aec6e8", label="Baseline"),
+        mpatches.Patch(color="#ffb347", label="KMeans (unsupervised)"),
+        mpatches.Patch(color="#90ee90", label="GMM (unsupervised)"),
+        mpatches.Patch(color="#c0c0c0", label="GBClassifier (StratifiedKFold)"),
+        mpatches.Patch(color="#c9b8d8", label="Regressor (RepeatedKFold)"),
+        mpatches.Patch(color="#80cbc4", label="Semi-supervised (RepeatedKFold)"),
+        mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner"),
+    ]
+    ax.legend(handles=legend_patches, fontsize=8, loc="upper right")
 
     # Annotate winner
     ax.text(
