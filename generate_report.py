@@ -19,7 +19,7 @@ Figures produced
 01_pipeline_overview.png         – annotated flow diagram of the 5-step pipeline
 02_pca_explained_variance.png    – cumulative explained variance vs. n components
 03_pca_scatter.png               – policies in PC1–PC2 space coloured by risk tier
-04_model_selection_deviance.png  – GLM deviance for all 6 clustering configs + baseline
+04_model_selection_deviance.png  – GLM deviance for all 6 clustering configs + 3 supervised configs + baseline
 05_tier_distribution.png         – policy count per risk tier (train set)
 06_claim_by_tier.png             – claim amount box plots by risk tier
 07_glm_coefficients.png          – forest plot of risk-tier dummy coefficients
@@ -41,6 +41,7 @@ import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
@@ -337,6 +338,31 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 dev = float("nan")
             model_deviances.append((f"{model_name}\nk={n_clusters}", dev))
 
+    # Supervised approach × k ∈ {4, 5, 6}
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train = X_pca[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    for n_tiers in [4, 5, 6]:
+        target_tiers = (
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+        clf_sup = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf_sup.fit(X_train, target_tiers)
+        predicted = clf_sup.predict(X_pca)
+        policy_tier = dict(zip(features_df["PolicyID"], predicted))
+        df = lc_train.copy()
+        df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+        try:
+            dev = _fit_glm(df, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except (np.linalg.LinAlgError, ValueError):
+            dev = float("nan")
+        model_deviances.append((f"Supervised\nk={n_tiers}", dev))
+
     labels_x = ["Baseline\n(no tier)"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
 
@@ -361,7 +387,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
-    ax.set_title("Model Selection – GLM Deviance by Clustering Configuration", fontsize=12)
+    ax.set_title("Model Selection – GLM Deviance by Configuration\n(Unsupervised Clustering vs Supervised)", fontsize=12)
     ax.legend(fontsize=9)
     ax.set_ylim(bottom=min(d for d in deviances if not np.isnan(d)) - 1)
 

@@ -1,39 +1,47 @@
 """Driver behavior classification from telematics data.
 
 Classifies the 105 policies into risk tiers (1–6) using per-policy behavioral
-features engineered from raw telematics records.  The best clustering
-configuration (model type and number of clusters) is selected by minimising
-the Gamma-GLM deviance on the training loss-cost data.  Within a chosen
-configuration the cluster-to-tier ordering is also optimised via the same GLM
-objective so that tier 1 = lowest risk and tier 6 = highest risk.
+features engineered from raw telematics records.  Both an unsupervised and a
+supervised approach are evaluated; the configuration with the lowest Gamma-GLM
+deviance on the training loss-cost data is selected.
 
-Classification process (< 200 words)
--------------------------------------
+Unsupervised path
+-----------------
 1. Feature engineering – for each telematics signal (speed, accelerometer
    magnitude, longitudinal acceleration, RPM, engine load, throttle, km/L)
    the full empirical distribution is encoded as an evenly-spaced quantile
-   vector (11 points from 0% to 100% in steps of 10%).  No individual
-   percentile is singled out as "important"; the entire distribution shape
-   is represented uniformly.  Trip count is added as a volume feature.
+   vector (21 points from 0% to 100% in steps of 5%).  Trip count is added
+   as a volume feature.
 
-2. Dimensionality reduction – PCA is applied to the standardised quantile
-   matrix.  The number of retained components is determined automatically
-   to explain ≥ 95% of variance, so the model learns which combinations
-   of distributional features separate policies most.
+2. Dimensionality reduction – PCA (30 components) is applied to the
+   standardised quantile matrix.
 
 3. Model comparison – KMeans and Gaussian-Mixture models are fitted with
-   k ∈ {4, 5, 6} clusters on the PCA components.  For each configuration
-   the resulting risk-tier column is merged into the training data and the
-   fixed Gamma-GLM is re-fitted; the configuration with the lowest deviance
-   wins.
+   k ∈ {4, 5, 6} clusters on the PCA components.  Each configuration is
+   scored by Gamma-GLM deviance.
 
 4. Cluster ordering – within the winning configuration the mapping of raw
    cluster labels to ordered risk tiers (1 = safest, k = riskiest) is
    chosen by exhaustive permutation search over the GLM deviance objective
    (at most 720 permutations for k = 6).
 
-5. Output – driver_risk_tier is appended to both LC_train.csv and
-   LC_test.csv as a string category.
+Supervised path
+---------------
+A supervised approach is also evaluated alongside the unsupervised candidates.
+Because claim amounts are available for all 105 training policies, they act as
+a ground-truth signal:
+
+1. The mean claim amount per policy is computed from the training data and
+   binned into k ∈ {4, 5, 6} quantile tiers to create tier labels.
+
+2. A Gradient Boosting classifier is trained on the same PCA-reduced
+   telematics features to predict those labels.
+
+3. GLM deviance for each k is recorded and entered into the same comparison
+   pool as the unsupervised candidates.
+
+The approach with the lowest overall deviance wins and is used to assign
+driver_risk_tier to both LC_train.csv and LC_test.csv.
 """
 
 import warnings
@@ -45,6 +53,7 @@ import statsmodels.api as sm
 import statsmodels.formula.api as smf
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
@@ -230,6 +239,75 @@ def _order_by_claim_mean(
 
 
 # ---------------------------------------------------------------------------
+# Supervised classification via claim-amount labels
+# ---------------------------------------------------------------------------
+
+def _run_supervised(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers using a supervised gradient-boosting classifier.
+
+    Training labels are derived by binning each policy's mean claim amount
+    (from ``lc_train``) into ``n_tiers`` equal-frequency quantile buckets,
+    so tier 1 corresponds to the lowest claim amounts and tier ``n_tiers`` to
+    the highest.  A :class:`~sklearn.ensemble.GradientBoostingClassifier` is
+    then trained on the PCA-reduced telematics features and used to predict
+    tiers for every policy (train and test alike).
+
+    Parameters
+    ----------
+    features_df:
+        Per-policy feature table with a ``PolicyID`` column (same order as
+        rows in ``X``).
+    X:
+        PCA-reduced feature matrix (one row per policy).
+    lc_train:
+        Training loss-cost data with ``PolicyID`` and ``claim_amount`` columns.
+    n_tiers:
+        Number of risk tiers (typically 4, 5, or 6).
+
+    Returns
+    -------
+    labels : np.ndarray
+        Predicted tier (1-based) for each policy in ``features_df``.
+    deviance : float
+        Gamma-GLM deviance on the training set using these tier assignments.
+    """
+    # Mean claim amount per training policy → supervised tier labels
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    # Quantile-bin claim amounts into n_tiers balanced buckets (1-based)
+    tier_labels = pd.qcut(
+        claims_train, q=n_tiers, labels=False, duplicates="drop"
+    ).astype(int) + 1
+
+    # Train the classifier
+    clf = GradientBoostingClassifier(n_estimators=100, random_state=42)
+    clf.fit(X_train, tier_labels)
+
+    # Predict tiers for every policy (including test)
+    predicted_tiers = clf.predict(X)
+
+    # Evaluate GLM deviance on training data
+    policy_tier_map = dict(zip(features_df["PolicyID"], predicted_tiers))
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(policy_tier_map).astype(str)
+    try:
+        deviance = _fit_glm(df, extra_cats=["driver_risk_tier"])
+    except Exception:
+        deviance = float("inf")
+
+    return predicted_tiers, deviance
+
+
+# ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
 
@@ -262,8 +340,9 @@ def run_classification():
 
     # ------------------------------------------------------------------
     # Model comparison: KMeans vs GaussianMixture × k ∈ {4, 5, 6}
-    # For each config, order clusters by mean claim amount (fast proxy),
-    # fit the GLM, and record deviance.
+    # plus Supervised (GradientBoosting) × k ∈ {4, 5, 6}.
+    # For each config, fit the GLM with the resulting risk tiers and
+    # record deviance.
     # ------------------------------------------------------------------
     print("\nComparing clustering models...")
     results = []
@@ -301,8 +380,26 @@ def run_classification():
                     "k": n_clusters,
                     "deviance": dev,
                     "labels": labels.copy(),
+                    "supervised": False,
                 }
             )
+
+    # ------------------------------------------------------------------
+    # Supervised approach × k ∈ {4, 5, 6}
+    # ------------------------------------------------------------------
+    print("\nComparing supervised models...")
+    for n_tiers in [4, 5, 6]:
+        sup_labels, dev = _run_supervised(features_df, X, lc_train, n_tiers)
+        print(f"  Supervised k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "Supervised",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": sup_labels.copy(),
+                "supervised": True,
+            }
+        )
 
     # Choose configuration with lowest deviance
     best = min(results, key=lambda r: r["deviance"])
@@ -312,13 +409,21 @@ def run_classification():
     )
 
     # ------------------------------------------------------------------
-    # Optimise cluster ordering for the winning configuration
+    # Determine final tier assignments for the winning configuration
     # ------------------------------------------------------------------
-    print("Optimising cluster-to-tier ordering via GLM objective...")
     best_labels = best["labels"]
-    label_to_tier = optimise_ordering(best_labels, features_df, lc_train)
 
-    final_tiers = np.array([label_to_tier[l] for l in best_labels])
+    if best["supervised"]:
+        # Supervised tiers are already optimally ordered (derived from
+        # quantile-binned claim amounts), so no permutation search needed.
+        print("Using supervised tier assignments (no permutation search needed).")
+        final_tiers = best_labels
+    else:
+        # Optimise cluster ordering for the winning unsupervised configuration
+        print("Optimising cluster-to-tier ordering via GLM objective...")
+        label_to_tier = optimise_ordering(best_labels, features_df, lc_train)
+        final_tiers = np.array([label_to_tier[l] for l in best_labels])
+
     policy_tier_map = dict(zip(features_df["PolicyID"], final_tiers))
 
     # ------------------------------------------------------------------
