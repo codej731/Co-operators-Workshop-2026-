@@ -30,6 +30,7 @@ Figures produced
 12_quantile_encoding.png           – illustration of quantile-level feature encoding
 13_quantile_level_selection.png    – GLM deviance vs. number of quantile levels (justifies 20)
 14_imputation_comparison.png       – median vs KNN imputation cross-validated deviance
+15_ridge_tier_assignment.png       – Ridge regression predictions → quantile bins → 6 risk tiers
 """
 
 import os
@@ -1243,6 +1244,104 @@ def fig_imputation_comparison(telem, lc_train):
     return winner, deviances
 
 
+def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
+    """Show how Ridge regression predictions are binned into 6 risk tiers.
+
+    Two panels:
+    - Left: policies sorted by Ridge predicted score, coloured by final tier,
+      with horizontal lines at the 5 quantile bin boundaries.
+    - Right: bar chart of policy count per tier (confirms equal-sized bins).
+
+    Parameters
+    ----------
+    features_df : pd.DataFrame
+        Per-policy feature table with a PolicyID column.
+    X_pca : np.ndarray
+        PCA-reduced feature matrix (one row per policy, same order as features_df).
+    lc_train : pd.DataFrame
+        Training loss-cost data with PolicyID and claim_amount columns.
+
+    Saves
+    -----
+    report/15_ridge_tier_assignment.png
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train = X_pca[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    n_tiers = 6
+    reg = Ridge(alpha=1.0)
+    reg.fit(X_train, claims_train)
+    train_preds = reg.predict(X_train)
+
+    _, bin_edges = pd.qcut(train_preds, q=n_tiers, retbins=True, duplicates="drop")
+    bin_edges[0] = -np.inf
+    bin_edges[-1] = np.inf
+    tiers = np.clip(
+        pd.Series(pd.cut(train_preds, bins=bin_edges, labels=False))
+        .fillna(0).astype(int).values + 1,
+        1, n_tiers,
+    )
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+
+    # Left panel – sorted predictions coloured by tier
+    ax_left = axes[0]
+    sorted_idx = np.argsort(train_preds)
+    sorted_preds = train_preds[sorted_idx]
+    sorted_tiers = tiers[sorted_idx]
+
+    for t in range(1, n_tiers + 1):
+        mask = sorted_tiers == t
+        ax_left.scatter(
+            np.where(mask)[0], sorted_preds[mask],
+            c=[TIER_COLORS.get(str(t), "#cccccc")],
+            label=f"Tier {t}", s=55, zorder=3,
+        )
+
+    # Draw bin boundary lines (skip ±inf)
+    for edge in bin_edges[1:-1]:
+        ax_left.axhline(edge, color="#555555", linewidth=1.2,
+                        linestyle="--", alpha=0.6)
+
+    ax_left.set_xlabel("Policy rank (sorted by Ridge score)", fontsize=11)
+    ax_left.set_ylabel("Ridge Predicted Claim Amount", fontsize=11)
+    ax_left.set_title("Step 1 – Sort by Ridge Score", fontsize=12, fontweight="bold")
+    ax_left.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
+
+    # Right panel – policy count per tier
+    ax_right = axes[1]
+    tier_vals, counts = np.unique(tiers, return_counts=True)
+    bars = ax_right.bar(
+        [f"Tier {t}" for t in tier_vals],
+        counts,
+        color=[TIER_COLORS.get(str(t), "#cccccc") for t in tier_vals],
+        edgecolor="#888888",
+    )
+    for bar, count in zip(bars, counts):
+        ax_right.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 0.1,
+            str(count), ha="center", va="bottom", fontsize=10,
+        )
+    ax_right.set_xlabel("Risk Tier", fontsize=11)
+    ax_right.set_ylabel("Number of Policies", fontsize=11)
+    ax_right.set_title("Step 2 – Quantile Bins → 6 Tiers", fontsize=12,
+                        fontweight="bold")
+
+    fig.suptitle(
+        "Ridge Regression → Discrete Risk Tier Assignment",
+        fontsize=14, fontweight="bold",
+    )
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "15_ridge_tier_assignment.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
 def main():
     print("Loading data...")
     lc_train = load_train()
@@ -1270,6 +1369,7 @@ def main():
     fig_quantile_encoding(telem)
     fig_quantile_level_selection(telem, lc_train)
     fig_imputation_comparison(telem, lc_train)
+    fig_ridge_tier_assignment(features_df, X_pca, lc_train)
 
     print(f"\nAll figures saved to {REPORT_DIR}/")
 

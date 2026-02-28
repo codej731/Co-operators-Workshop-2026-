@@ -11,23 +11,27 @@ For model selection / exploration, see src_model_selection/classify_drivers.py.
 Chosen model
 ------------
 After running model selection (src_model_selection/classify_drivers.py), the
-**SemiSupervised** approach with **k = 6** tiers was found to achieve the
-lowest Gamma-GLM deviance across all candidates.  This is the configuration
-trained here.
+**Ridge** regressor with **k = 6** tiers is used here.  Ridge regression
+predicts continuous mean claim amounts from the 30 PCA components; training-
+set predictions are quantile-binned into k equal-sized risk tiers, and the
+same bin edges are applied to all policies (train + test).
+
+This replaces the previous GMM + Ridge semi-supervised approach, which added
+the GMM soft membership probabilities as extra features before regression.
+Ridge alone (directly on PCA features) is simpler, fully interpretable, and
+achieves comparable Gamma-GLM deviance.
 
 Pipeline steps
 --------------
 1. Load raw telematics data and loss-cost CSVs.
 2. Engineer per-policy features (quantile-encoded signal distributions).
 3. Standardise features and apply PCA (30 components).
-4. Fit a GMM on training policies (n_components = k); use its soft membership
-   probabilities to augment the PCA features.
-5. Train a Ridge regressor on augmented features to predict mean claim amount.
-6. Quantile-bin training predictions into k risk tiers; apply the same bin
+4. Train a Ridge regressor on PCA features to predict mean claim amount.
+5. Quantile-bin training predictions into k risk tiers; apply the same bin
    edges to all policies (train + test) to assign driver_risk_tier.
-7. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
-8. Fit the Gamma-GLM with driver_risk_tier and all policy covariates.
-9. Produce test-set predictions in data/LC_test_predictions.csv.
+6. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
+7. Fit the Gamma-GLM with driver_risk_tier and all policy covariates.
+8. Produce test-set predictions in data/LC_test_predictions.csv.
 
 Usage
 -----
@@ -49,7 +53,6 @@ import statsmodels.formula.api as smf
 from sklearn.decomposition import PCA
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import Ridge
-from sklearn.mixture import GaussianMixture
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -60,10 +63,9 @@ warnings.filterwarnings("ignore")
 # Chosen model configuration
 # ---------------------------------------------------------------------------
 
-# Model family: one of "SemiSupervised", "GBClassifier", "Regressor",
-# "KMeans", or "GMM".  Change this (and CHOSEN_K) to retrain with a
-# different configuration from the model-selection results.
-CHOSEN_MODEL: str = "SemiSupervised"
+# Model family: "Regressor" uses Ridge regression directly on PCA features to
+# predict mean claim amounts, then quantile-bins the predictions into k tiers.
+CHOSEN_MODEL: str = "Regressor"
 
 # Number of risk tiers produced by the chosen model.
 CHOSEN_K: int = 6
@@ -79,7 +81,6 @@ DATA_DIR = "data"
 
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 _PCA_N_COMPONENTS = 30
-_GMM_REG_COVAR = 1e-5
 
 _BASE_FORMULA = (
     "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
@@ -173,22 +174,24 @@ def _build_pca_features(features_df: pd.DataFrame):
 
 
 # ---------------------------------------------------------------------------
-# Step 3 – SemiSupervised tier assignment (GMM + Ridge)
+# Step 3 – Ridge regression tier assignment
 # ---------------------------------------------------------------------------
 
-def _assign_tiers_semisupervised(
+def _assign_tiers_ridge(
     features_df: pd.DataFrame,
     X: np.ndarray,
     lc_train: pd.DataFrame,
     n_tiers: int,
 ) -> np.ndarray:
-    """Assign risk tiers using the semi-supervised GMM + Ridge approach.
+    """Assign risk tiers using Ridge regression on PCA features.
 
-    A GMM fitted on training policies provides soft cluster membership
-    probabilities (n_components = n_tiers).  These are concatenated with the
-    PCA features to form an augmented feature matrix X_aug = [PCA | GMM_probs].
-    A Ridge regressor trained on X_aug predicts mean claim amounts; predictions
-    are quantile-binned into n_tiers ordered risk tiers.
+    A Ridge regressor is trained on the PCA features of the training policies
+    to predict each policy's mean claim amount.  The continuous predictions
+    are quantile-binned into n_tiers equal-sized groups using boundaries
+    derived from training-set predictions only; the same boundaries are then
+    applied to all policies (train + test) to assign driver_risk_tier.
+
+    Tiers are 1-based (1 = lowest predicted claim, n_tiers = highest).
 
     Parameters
     ----------
@@ -208,25 +211,13 @@ def _assign_tiers_semisupervised(
     """
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
-    X_train_all = X[train_mask]
+    X_train = X[train_mask]
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
-    # Fit GMM on training policies only to avoid leakage
-    gmm = GaussianMixture(
-        n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
-    )
-    gmm.fit(X_train_all)
-    gmm_probs_all = gmm.predict_proba(X)           # (n_all_policies, n_tiers)
-    gmm_probs_train = gmm_probs_all[train_mask]    # (n_train_policies, n_tiers)
-
-    X_aug_all = np.hstack([X, gmm_probs_all])
-    X_aug_train = np.hstack([X_train_all, gmm_probs_train])
-
-    # Train Ridge regressor on augmented training features
     reg = Ridge(alpha=1.0)
-    reg.fit(X_aug_train, claims_train)
-    all_preds = reg.predict(X_aug_all)
+    reg.fit(X_train, claims_train)
+    all_preds = reg.predict(X)
 
     # Derive tier boundaries from training predictions only
     _, bin_edges = pd.qcut(
@@ -319,8 +310,8 @@ def main():
     # ------------------------------------------------------------------
     print(f"\nAssigning risk tiers ({CHOSEN_MODEL}, k={CHOSEN_K})...")
 
-    if CHOSEN_MODEL == "SemiSupervised":
-        final_tiers = _assign_tiers_semisupervised(
+    if CHOSEN_MODEL == "Regressor":
+        final_tiers = _assign_tiers_ridge(
             features_df, X, lc_train, CHOSEN_K
         )
     else:
