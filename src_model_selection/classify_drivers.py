@@ -490,14 +490,7 @@ def _run_regressor(
                     pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
                     .fillna(0).astype(int) + 1
                 )
-                raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
-                # Re-order tier labels so that tier 1 has the lowest observed
-                # mean claim amount in the training set and tier n_tiers the
-                # highest, ensuring actuarially coherent GLM coefficients.
-                old_to_new = _order_by_claim_mean(raw_tiers, features_df, lc_train)
-                best_final_tiers = np.clip(
-                    np.array([old_to_new.get(t, t) for t in raw_tiers]), 1, n_tiers
-                )
+                best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
             except ValueError:
                 pass
 
