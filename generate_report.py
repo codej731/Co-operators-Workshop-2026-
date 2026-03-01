@@ -142,7 +142,12 @@ def _deviance_only(df):
 # ---------------------------------------------------------------------------
 
 def build_pca_space(telem, lc_train):
-    """Return (features_df, X_pca, pca, scaler)."""
+    """Return (features_df, X_pca, pca, scaler).
+
+    The StandardScaler and PCA are fitted on training policies only to avoid
+    leaking test-set statistics into the preprocessing step.  All policies
+    (train and test) are then transformed using those fitted objects.
+    """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
@@ -168,10 +173,14 @@ def build_pca_space(telem, lc_train):
     num_cols = [c for c in features_df.columns if c != "PolicyID"]
     features_df[num_cols] = features_df[num_cols].fillna(features_df[num_cols].median())
 
+    # Fit scaler and PCA on training policies only; transform all policies.
+    train_mask = features_df["PolicyID"].isin(lc_train["PolicyID"].unique())
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[num_cols])
+    scaler.fit(features_df.loc[train_mask, num_cols])
+    X_scaled = scaler.transform(features_df[num_cols])
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X_pca = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_mask.values])
+    X_pca = pca.transform(X_scaled)
     return features_df, X_pca, pca, scaler
 
 
@@ -679,8 +688,12 @@ def fig_predicted_vs_actual(lc_train):
         ax.set_title(title, fontsize=11)
         ax.legend(fontsize=9)
 
-    fig.suptitle("Predicted vs. Actual Claim Amounts (Training Set)", fontsize=12,
-                 fontweight="bold")
+    fig.suptitle(
+        "Predicted vs. Actual Claim Amounts – In-Sample (Training Set)\n"
+        "Note: r values reflect in-sample fit; out-of-sample deviance is "
+        "reported via cross-validation in Figure 04.",
+        fontsize=11, fontweight="bold",
+    )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "09_predicted_vs_actual.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")

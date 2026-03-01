@@ -26,6 +26,12 @@ def run_model():
                  pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
                  vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
+    # NOTE: drv_sex1 (gender) is included in the formula above.  In many
+    # jurisdictions—including the EU (Test-Achats ruling, C-236/09, 2012)—
+    # using gender as an insurance pricing factor is prohibited.  Review
+    # local regulatory requirements before deploying this model and consider
+    # removing drv_sex1 if the intended market requires gender-neutral pricing.
+
     # ------------------------------------------------------------------
     # Stratified 90-10 train-validation split for model validation.
     # Stratify by driver_risk_tier to preserve tier proportions in both
@@ -76,6 +82,24 @@ def run_model():
     result = model.fit()
 
     print(result.summary())
+
+    # ------------------------------------------------------------------
+    # Regulatory / actuarial sanity check: tier coefficients should be
+    # monotonically non-decreasing (higher tier → higher log-claim).
+    # ------------------------------------------------------------------
+    summary_df = result.summary2().tables[1]
+    tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
+    tier_coefs = tier_rows["Coef."].sort_index()
+    if len(tier_coefs) > 1:
+        if not all(tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
+                   for i in range(len(tier_coefs) - 1)):
+            print(
+                "\n⚠  WARNING: driver_risk_tier GLM coefficients are NOT "
+                "monotonically non-decreasing.  Review tier boundaries.\n"
+                f"  Tier coefficients: {tier_coefs.to_dict()}\n"
+            )
+        else:
+            print("\n✓  Tier coefficients are monotonically non-decreasing.\n")
 
     # Produce predictions on the test set
     LC_test_data = load_test()

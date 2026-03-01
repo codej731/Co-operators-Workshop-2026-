@@ -709,16 +709,21 @@ def run_classification():
     features_df = engineer_features(telem, impute=winner_impute)
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
 
-    # Standardise the quantile-distribution feature matrix
+    # Standardise the quantile-distribution feature matrix.
+    # Fit scaler and PCA on training policies only to avoid leaking test-set
+    # statistics into preprocessing (a common ML critique).
+    train_feat_mask = features_df["PolicyID"].isin(lc_train["PolicyID"].unique())
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[feature_cols])
+    scaler.fit(features_df.loc[train_feat_mask, feature_cols])
+    X_scaled = scaler.transform(features_df[feature_cols])
 
     # Learn a compact representation via PCA.
     # _PCA_N_COMPONENTS principal components are retained; PCA discovers which
     # linear combinations of the full quantile-distribution features separate
     # policies most, without any hand-picked statistics.
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_feat_mask.values])
+    X = pca.transform(X_scaled)
     print(
         f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"

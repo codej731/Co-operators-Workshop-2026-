@@ -156,8 +156,20 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
 # Step 2 – PCA
 # ---------------------------------------------------------------------------
 
-def _build_pca_features(features_df: pd.DataFrame):
+def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
     """Standardise and project features onto the first _PCA_N_COMPONENTS PCs.
+
+    The scaler and PCA are fitted on training policies only to avoid leaking
+    test-set statistics into the preprocessing step.  All policies (train and
+    test) are then transformed using those fitted objects.
+
+    Parameters
+    ----------
+    features_df : pd.DataFrame
+        Per-policy feature table with a PolicyID column (all policies).
+    train_policy_ids : array-like, optional
+        PolicyIDs of the training set used to fit the scaler and PCA.
+        If None, all rows are used (backward-compatible but not recommended).
 
     Returns
     -------
@@ -166,10 +178,16 @@ def _build_pca_features(features_df: pd.DataFrame):
     pca    : fitted PCA
     """
     feat_cols = [c for c in features_df.columns if c != "PolicyID"]
+    if train_policy_ids is not None:
+        train_mask = features_df["PolicyID"].isin(train_policy_ids)
+    else:
+        train_mask = pd.Series(True, index=features_df.index)
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[feat_cols])
+    scaler.fit(features_df.loc[train_mask, feat_cols])
+    X_scaled = scaler.transform(features_df[feat_cols])
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X_pca = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_mask.values])
+    X_pca = pca.transform(X_scaled)
     print(
         f"  PCA: {len(feat_cols)} quantile features → {X_pca.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
@@ -262,6 +280,12 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     """
     formula = _BASE_FORMULA + " + driver_risk_tier"
 
+    # NOTE: drv_sex1 (gender) is included in _BASE_FORMULA.  In many
+    # jurisdictions—including the EU (Test-Achats ruling, C-236/09, 2012)—
+    # using gender as an insurance pricing factor is prohibited.  Review
+    # local regulatory requirements before deploying this model and consider
+    # removing drv_sex1 if the intended market requires gender-neutral pricing.
+
     categorical_cols = _CATEGORICAL_COLS + ["driver_risk_tier"]
 
     train = lc_train.copy()
@@ -316,6 +340,34 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     result = model.fit()
     print(result.summary())
 
+    # ------------------------------------------------------------------
+    # Regulatory / actuarial sanity check: tier coefficients should be
+    # monotonically non-decreasing (higher tier → higher log-claim).
+    # A non-monotone ordering would mean the model assigns a lower
+    # expected loss to a higher-numbered tier, which is incoherent for
+    # a risk-ordered tier system and would be flagged by regulators.
+    # ------------------------------------------------------------------
+    summary_df = result.summary2().tables[1]
+    tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
+    tier_coefs = tier_rows["Coef."].sort_index()
+    if len(tier_coefs) > 1:
+        if not all(tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
+                   for i in range(len(tier_coefs) - 1)):
+            print(
+                "\n⚠  WARNING: driver_risk_tier GLM coefficients are NOT "
+                "monotonically non-decreasing.  This means at least one "
+                "higher tier has a lower log-claim coefficient than the "
+                "tier below it, which undermines the ordered risk "
+                "interpretation.  Consider reviewing the tier boundaries "
+                "or the number of tiers.\n"
+                f"  Tier coefficients: {tier_coefs.to_dict()}\n"
+            )
+        else:
+            print(
+                "\n✓  Tier coefficients are monotonically non-decreasing "
+                "(actuarially coherent).\n"
+            )
+
     test = lc_test.copy()
     for col in categorical_cols:
         if col in test.columns:
@@ -352,7 +404,9 @@ def main():
     # PCA
     # ------------------------------------------------------------------
     print("\nApplying PCA...")
-    X, _scaler, _pca = _build_pca_features(features_df)
+    X, _scaler, _pca = _build_pca_features(
+        features_df, train_policy_ids=lc_train["PolicyID"].unique()
+    )
 
     # ------------------------------------------------------------------
     # Tier assignment using chosen model
