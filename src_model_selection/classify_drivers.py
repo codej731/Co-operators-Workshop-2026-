@@ -483,7 +483,14 @@ def _run_regressor(
                     pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
                     .fillna(0).astype(int) + 1
                 )
-                best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+                raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+                # Re-order tier labels so that tier 1 has the lowest observed
+                # mean claim amount in the training set and tier n_tiers the
+                # highest, ensuring actuarially coherent GLM coefficients.
+                old_to_new = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+                best_final_tiers = np.clip(
+                    np.array([old_to_new.get(t, t) for t in raw_tiers]), 1, n_tiers
+                )
             except ValueError:
                 pass
 
@@ -595,7 +602,12 @@ def _run_semisupervised(
             pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
             .fillna(0).astype(int) + 1
         )
-        final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+        raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+        # Re-order tier labels so that tier 1 has the lowest observed mean
+        # claim amount in the training set and tier n_tiers the highest,
+        # ensuring actuarially coherent GLM coefficients.
+        tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+        final_tiers = np.array([tier_map.get(t, t) for t in raw_tiers])
     except ValueError:
         final_tiers = np.ones(len(features_df), dtype=int)
 
