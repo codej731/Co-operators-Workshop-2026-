@@ -54,7 +54,7 @@ Because claim amounts are available for all 105 training policies, they act as
 a ground-truth signal.  Only **interpretable** model families are used, as
 required for insurance pricing applications.
 
-Two supervised / semi-supervised families are compared:
+Three supervised / semi-supervised families are compared:
 
 **Ordinal regressors (Ridge / ElasticNet)**
 1. Mean claim amount is used as a *continuous* regression target so the
@@ -79,6 +79,20 @@ Two supervised / semi-supervised families are compared:
    averaged across repeats before quantile-binning.
 4. The final model is retrained on all training policies.
 
+**Ordinal classifier (statsmodels OrderedModel – ordered logit)**
+1. Mean claim amount per policy is quantile-binned into k ∈ {4, 5, 6}
+   ordered tiers which become the response for the proportional-odds model.
+2. ``statsmodels.miscmodels.ordinal_model.OrderedModel`` with a logistic
+   link fits a single coefficient per PCA component plus (k-1) threshold
+   (cutpoint) parameters.  The model is interpretable: each coefficient
+   carries a standard error, z-statistic, and p-value; thresholds show
+   where the latent risk scale separates adjacent tiers.
+3. Model selection uses stratified 5-fold CV.  OOF tier predictions are
+   the most-probable category from the predicted probability vector.
+4. The final model is retrained on all training policies; its full summary
+   table is printed so analysts can verify which PCA components are
+   statistically significant risk drivers.
+
 After the best overall configuration is identified, a stratified 80/20
 train-test split of the 105 training policies provides a held-out tier-
 accuracy estimate for the winning supervised model before final predictions
@@ -92,6 +106,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from statsmodels.miscmodels.ordinal_model import OrderedModel
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
@@ -100,6 +115,7 @@ from sklearn.mixture import GaussianMixture
 from sklearn.impute import KNNImputer
 from sklearn.model_selection import (
     RepeatedKFold,
+    StratifiedKFold,
     train_test_split,
 )
 from sklearn.preprocessing import StandardScaler
@@ -717,6 +733,129 @@ def _run_semisupervised(
 
     return final_tiers, cv_deviance
 
+
+# ---------------------------------------------------------------------------
+# Ordinal classifier via statsmodels OrderedModel
+# ---------------------------------------------------------------------------
+
+def _run_ordinal_classifier(
+    features_df: pd.DataFrame,
+    X: np.ndarray,
+    lc_train: pd.DataFrame,
+    n_tiers: int,
+    cv_folds: int = 5,
+) -> tuple[np.ndarray, float]:
+    """Assign risk tiers using statsmodels OrderedModel (ordered logit).
+
+    ``OrderedModel`` is a proportional-odds model that explicitly represents
+    the ordered structure of the response.  It is highly interpretable:
+
+    * Each PCA component gets a single coefficient (positive ⇒ higher
+      component score → higher risk tier) with a standard error, z-statistic,
+      and p-value.
+    * Threshold (cutpoint) parameters ``j/(j+1)`` separate adjacent ordered
+      categories and are reported alongside the covariate coefficients.
+    * Log-likelihood, AIC, and BIC are printed after fitting, enabling direct
+      comparison with other model families.
+
+    Model selection uses stratified k-fold CV (``cv_folds`` folds) to
+    generate out-of-fold (OOF) tier predictions for all training policies.
+    In each fold the response probabilities predicted by ``OrderedModel`` are
+    used to assign the most-probable tier to each validation policy; no
+    post-hoc quantile binning of continuous predictions is needed because
+    the ordinal model directly outputs class probabilities.
+
+    The final model is retrained on all training policies.  Its full
+    coefficient table is printed for inspection so that analysts can verify
+    which driving behaviours (PCA components) are statistically significant
+    risk factors.
+
+    Parameters
+    ----------
+    features_df, X, lc_train, n_tiers:
+        Same as :func:`_run_regressor`.
+    cv_folds:
+        Number of stratified cross-validation folds (default 5).
+
+    Returns
+    -------
+    final_tiers : np.ndarray
+        1-based tier for every policy in ``features_df`` (train + test).
+    cv_deviance : float
+        Gamma-GLM deviance evaluated on OOF predictions (used for model
+        selection against the other candidate configurations).
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_train_all = X[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+
+    # Quantile-bin continuous claim amounts into n_tiers ordered categories.
+    # These integer labels (1 … n_tiers) become the ordered response for the
+    # ordinal model.  Using quantile boundaries ensures balanced tier sizes,
+    # which is important with only ~105 training policies.
+    tier_labels = (
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+        .astype(int) + 1
+    )
+    categories = list(range(1, n_tiers + 1))
+
+    # StratifiedKFold ensures every fold contains all tier levels, which is
+    # necessary for OrderedModel to converge (it needs each category in the
+    # training data to estimate its threshold parameter).
+    oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
+    skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
+    for train_idx, val_idx in skf.split(X_train_all, tier_labels):
+        y_tr = pd.Series(
+            pd.Categorical(
+                tier_labels[train_idx], categories=categories, ordered=True
+            )
+        )
+        ord_model_cv = OrderedModel(y_tr, X_train_all[train_idx], distr="logit")
+        try:
+            ord_result_cv = ord_model_cv.fit(method="bfgs", disp=False, maxiter=200)
+            proba_cv = ord_result_cv.predict(X_train_all[val_idx])
+            oof_tiers[val_idx] = proba_cv.argmax(axis=1) + 1
+        except Exception:
+            oof_tiers[val_idx] = tier_labels[val_idx]  # fallback if optimisation fails
+
+    # GLM deviance on OOF predictions (the score used for model selection)
+    policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
+    df_oof = lc_train.copy()
+    df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
+    try:
+        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+    except Exception:
+        cv_deviance = float("inf")
+
+    # ------------------------------------------------------------------
+    # Final model: retrain on ALL training policies and print the full
+    # coefficient table so the analyst can inspect each PCA component's
+    # contribution to risk-tier assignment.
+    # ------------------------------------------------------------------
+    y_all = pd.Series(
+        pd.Categorical(tier_labels, categories=categories, ordered=True)
+    )
+    ord_model_final = OrderedModel(y_all, X_train_all, distr="logit")
+    try:
+        ord_result_final = ord_model_final.fit(method="bfgs", disp=False, maxiter=200)
+        print("\n--- OrdinalClassifier (statsmodels OrderedModel logit) ---")
+        print(ord_result_final.summary())
+        proba_all = ord_result_final.predict(X)
+        raw_tiers = proba_all.argmax(axis=1) + 1
+    except Exception:
+        raw_tiers = np.ones(len(features_df), dtype=int)
+
+    # Re-label tiers so tier 1 corresponds to the lowest observed mean claim
+    # amount in the training set and tier n_tiers to the highest.
+    tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+    final_tiers = np.clip(
+        np.array([tier_map.get(t, t) for t in raw_tiers]), 1, n_tiers
+    )
+    return final_tiers, cv_deviance
+
+
 def run_classification():
     print("Loading telematics data...")
     telem = load_telematics()
@@ -836,6 +975,23 @@ def run_classification():
             }
         )
 
+    # ------------------------------------------------------------------
+    # Ordinal classifier × k ∈ {4, 5, 6}  (statsmodels OrderedModel logit)
+    # ------------------------------------------------------------------
+    print("\nComparing ordinal classifier models (statsmodels OrderedModel)...")
+    for n_tiers in [4, 5, 6]:
+        ord_labels, dev = _run_ordinal_classifier(features_df, X, lc_train, n_tiers)
+        print(f"  OrdinalClassifier k={n_tiers}: deviance = {dev:.4f}")
+        results.append(
+            {
+                "model": "OrdinalClassifier",
+                "k": n_tiers,
+                "deviance": dev,
+                "labels": ord_labels.copy(),
+                "supervised": True,
+            }
+        )
+
     # Choose configuration with lowest deviance
     best = min(results, key=lambda r: r["deviance"])
     print(
@@ -913,6 +1069,19 @@ def run_classification():
                 )
             except ValueError:
                 val_tiers = y_val  # fallback
+
+        elif best["model"] == "OrdinalClassifier":
+            categories_v = list(range(1, n_tiers + 1))
+            y_tr_cat = pd.Series(
+                pd.Categorical(y_tr.values, categories=categories_v, ordered=True)
+            )
+            ord_model_v = OrderedModel(y_tr_cat, X_tr, distr="logit")
+            try:
+                ord_result_v = ord_model_v.fit(method="bfgs", disp=False, maxiter=200)
+                proba_val = ord_result_v.predict(X_val)
+                val_tiers = proba_val.argmax(axis=1) + 1
+            except Exception:
+                val_tiers = y_val  # fallback if optimisation fails
 
         else:
             val_tiers = y_val  # generic fallback

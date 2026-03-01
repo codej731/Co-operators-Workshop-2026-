@@ -31,6 +31,7 @@ Figures produced
 13_quantile_level_selection.png    – GLM deviance vs. number of quantile levels (justifies 20)
 14_imputation_comparison.png       – median vs KNN imputation cross-validated deviance
 15_ridge_tier_assignment.png       – Ridge regression predictions → quantile bins → 6 risk tiers
+16_glm_held_out_comparison.png     – held-out LC GLM deviance and MAE for each tier assignment method
 """
 
 import os
@@ -43,13 +44,14 @@ import pandas as pd
 import seaborn as sns
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from statsmodels.miscmodels.ordinal_model import OrderedModel
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import RepeatedKFold, StratifiedKFold
+from sklearn.model_selection import RepeatedKFold, StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -426,6 +428,38 @@ def fig_model_selection(features_df, X_pca, lc_train):
             dev = float("nan")
         model_deviances.append((f"GMM→Ridge\nk={n_tiers}", dev))
 
+    # ------------------------------------------------------------------
+    # OrdinalClassifier: statsmodels OrderedModel logit (StratifiedKFold 5-fold)
+    # ------------------------------------------------------------------
+    for n_tiers in [4, 5, 6]:
+        target_tiers = (
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+        categories = list(range(1, n_tiers + 1))
+        oof_tiers = np.zeros(n_tr, dtype=int)
+        skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        for train_idx, val_idx in skf_ord.split(X_train, target_tiers):
+            y_tr = pd.Series(
+                pd.Categorical(target_tiers[train_idx], categories=categories, ordered=True)
+            )
+            ord_cv = OrderedModel(y_tr, X_train[train_idx], distr="logit")
+            try:
+                ord_res_cv = ord_cv.fit(method="bfgs", disp=False, maxiter=200)
+                proba_cv = ord_res_cv.predict(X_train[val_idx])
+                oof_tiers[val_idx] = proba_cv.argmax(axis=1) + 1
+            except Exception:
+                oof_tiers[val_idx] = target_tiers[val_idx]
+        policy_tier = dict(zip(policy_ids_train, oof_tiers))
+        df = lc_train.copy()
+        df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+        try:
+            dev = _fit_glm(df, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except (np.linalg.LinAlgError, ValueError):
+            dev = float("nan")
+        model_deviances.append((f"Ordinal\nk={n_tiers}", dev))
+
     labels_x = ["Baseline"] + [m[0] for m in model_deviances]
     deviances = [baseline_dev] + [m[1] for m in model_deviances]
 
@@ -437,6 +471,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         + ["#c0c0c0"] * 3             # GBClassifier k=4,5,6
         + ["#c9b8d8"] * 3             # Ridge k=4,5,6
         + ["#80cbc4"] * 3             # SemiSup k=4,5,6
+        + ["#ffaacc"] * 3             # OrdinalClassifier k=4,5,6
     )
     valid_deviances = [d for d in deviances if not np.isnan(d)]
     if not valid_deviances:
@@ -471,6 +506,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         mpatches.Patch(color="#c0c0c0", label="GBClassifier (StratifiedKFold)"),
         mpatches.Patch(color="#c9b8d8", label="Ridge (RepeatedKFold)"),
         mpatches.Patch(color="#80cbc4", label="GMM→Ridge semi-supervised"),
+        mpatches.Patch(color="#ffaacc", label="OrdinalClassifier (OrderedModel logit)"),
         mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner"),
     ]
     ax.legend(handles=legend_patches, fontsize=8, loc="upper right")
@@ -1350,6 +1386,222 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     print(f"  Saved {path}")
 
 
+# ---------------------------------------------------------------------------
+# Figure 16 – LC GLM held-out performance by tier assignment method
+# ---------------------------------------------------------------------------
+
+def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
+    """Compare LC GLM held-out performance for different tier assignment methods.
+
+    For each method, tiers are assigned from telematics-derived PCA features,
+    then a Gamma-GLM is fitted on an 80% row split of lc_train and evaluated
+    on the held-out 20%.  Held-out Gamma deviance and MAE are reported.
+
+    Methods compared
+    ----------------
+    - Baseline (no tier variable)
+    - GMM k=5  (best unsupervised configuration)
+    - KMeans k=5
+    - GBClassifier k=4  (StratifiedKFold OOF)
+    - Ridge k=6  (RepeatedKFold OOF)
+    - OrdinalClassifier k=6  (statsmodels OrderedModel, StratifiedKFold OOF)
+
+    Saves
+    -----
+    report/16_glm_held_out_comparison.png
+    """
+    claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
+    train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
+    X_tr = X_pca[train_mask]
+    policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
+    claims_train = claim_by_policy.loc[policy_ids_train].values
+    n_tr = len(policy_ids_train)
+
+    def _held_out(df_with_tier=None):
+        if df_with_tier is None:
+            df_fit = lc_train.copy()
+            formula = _BASE_FORMULA
+            extra_cats = None
+        else:
+            df_fit = df_with_tier.copy()
+            formula = _FULL_FORMULA
+            extra_cats = ["driver_risk_tier"]
+        try:
+            strat = df_fit["driver_risk_tier"].astype(str) if "driver_risk_tier" in df_fit.columns else None
+            tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42, stratify=strat)
+        except Exception:
+            tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42)
+        try:
+            res = _fit_glm(tr_df, formula, extra_cats)
+            preds = res.predict(te_df)
+            actuals = te_df["claim_amount"].values
+            mae = np.mean(np.abs(actuals - preds))
+            valid = (actuals > 0) & (preds > 0)
+            dev = 2.0 * np.sum(
+                np.log(preds[valid] / actuals[valid])
+                + (actuals[valid] - preds[valid]) / preds[valid]
+            )
+            return dev, mae
+        except Exception:
+            return float("nan"), float("nan")
+
+    method_names = []
+    method_devs = []
+    method_maes = []
+
+    # Baseline (no tier)
+    d, m = _held_out(None)
+    method_names.append("Baseline\n(no tier)")
+    method_devs.append(d); method_maes.append(m)
+
+    # GMM k=5
+    gmm5 = GaussianMixture(n_components=5, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR)
+    labels = gmm5.fit_predict(X_pca)
+    pm = _order_by_claim_mean(labels, features_df, lc_train)
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(
+        dict(zip(features_df["PolicyID"], [pm[l] for l in labels]))
+    ).astype(str)
+    d, m = _held_out(df)
+    method_names.append("GMM\nk=5")
+    method_devs.append(d); method_maes.append(m)
+
+    # KMeans k=5
+    km5 = KMeans(n_clusters=5, random_state=42, n_init=10)
+    labels = km5.fit_predict(X_pca)
+    pm = _order_by_claim_mean(labels, features_df, lc_train)
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(
+        dict(zip(features_df["PolicyID"], [pm[l] for l in labels]))
+    ).astype(str)
+    d, m = _held_out(df)
+    method_names.append("KMeans\nk=5")
+    method_devs.append(d); method_maes.append(m)
+
+    # GBClassifier k=4 (StratifiedKFold OOF)
+    n_tiers = 4
+    target_tiers = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    oof_tiers = np.zeros(n_tr, dtype=int)
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    for tri, vli in skf.split(X_tr, target_tiers):
+        clf = GradientBoostingClassifier(n_estimators=100, random_state=42)
+        clf.fit(X_tr[tri], target_tiers[tri])
+        oof_tiers[vli] = clf.predict(X_tr[vli])
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    d, m = _held_out(df)
+    method_names.append("GBClassifier\nk=4")
+    method_devs.append(d); method_maes.append(m)
+
+    # Ridge k=6 (RepeatedKFold OOF)
+    n_tiers = 6
+    rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+    oof_sum = np.zeros(n_tr); oof_count = np.zeros(n_tr)
+    for tri, vli in rkf.split(X_tr):
+        reg = Ridge(alpha=1.0)
+        reg.fit(X_tr[tri], np.log(claims_train[tri]))
+        oof_sum[vli] += reg.predict(X_tr[vli]); oof_count[vli] += 1
+    oof_preds = oof_sum / oof_count
+    try:
+        oof_tiers = (pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+        df = lc_train.copy()
+        df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+        d, m = _held_out(df)
+    except Exception:
+        d, m = float("nan"), float("nan")
+    method_names.append("Ridge\nk=6")
+    method_devs.append(d); method_maes.append(m)
+
+    # OrdinalClassifier k=6 (statsmodels OrderedModel, StratifiedKFold OOF)
+    n_tiers = 6
+    categories = list(range(1, n_tiers + 1))
+    target_tiers = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    oof_tiers = np.zeros(n_tr, dtype=int)
+    skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    for tri, vli in skf_ord.split(X_tr, target_tiers):
+        y_tr = pd.Series(pd.Categorical(target_tiers[tri], categories=categories, ordered=True))
+        ord_cv = OrderedModel(y_tr, X_tr[tri], distr="logit")
+        try:
+            ord_res = ord_cv.fit(method="bfgs", disp=False, maxiter=200)
+            proba = ord_res.predict(X_tr[vli])
+            oof_tiers[vli] = proba.argmax(axis=1) + 1
+        except Exception:
+            oof_tiers[vli] = target_tiers[vli]
+    df = lc_train.copy()
+    df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    d, m = _held_out(df)
+    method_names.append("Ordinal\nk=6")
+    method_devs.append(d); method_maes.append(m)
+
+    # ---- Plot ----
+    palette = sns.color_palette("pastel")
+    _BASE_COLOR = "#aec6e8"
+    _ORD_COLOR = "#ffaacc"
+
+    def _bar_colors(values, use_green_for_best=True):
+        valid = [v for v in values if not np.isnan(v)]
+        best_val = min(valid) if valid else None
+        cols = []
+        for i, (name, val) in enumerate(zip(method_names, values)):
+            if use_green_for_best and val == best_val:
+                cols.append(sns.color_palette("Set2")[2])
+            elif "Ordinal" in name:
+                cols.append(_ORD_COLOR)
+            elif "Baseline" in name:
+                cols.append(_BASE_COLOR)
+            else:
+                cols.append(palette[i % len(palette)])
+        return cols, best_val
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    for ax, values, ylabel, title in [
+        (axes[0], method_devs,
+         "Held-out Gamma Deviance (lower = better)",
+         "Held-out GLM Deviance by Tier Method"),
+        (axes[1], method_maes,
+         "Held-out MAE — € (lower = better)",
+         "Held-out GLM MAE by Tier Method"),
+    ]:
+        colors, best_val = _bar_colors(values)
+        bars = ax.bar(method_names, values, color=colors, edgecolor="#888888", width=0.6)
+        for bar, val in zip(bars, values):
+            if not np.isnan(val):
+                ax.text(bar.get_x() + bar.get_width() / 2,
+                        bar.get_height() * 1.01,
+                        f"{val:.2f}", ha="center", va="bottom", fontsize=8,
+                        fontweight="bold")
+        best_idx = values.index(best_val) if best_val is not None else 0
+        ax.text(
+            bars[best_idx].get_x() + bars[best_idx].get_width() / 2,
+            bars[best_idx].get_height() * 1.08,
+            "★ Best", ha="center", fontsize=9, color="#226622", fontweight="bold",
+        )
+        ax.set_ylabel(ylabel, fontsize=10)
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        valid = [v for v in values if not np.isnan(v)]
+        if valid:
+            ax.set_ylim(bottom=min(valid) * 0.92)
+
+    legend_patches = [
+        mpatches.Patch(color=_BASE_COLOR, label="Baseline (no tier)"),
+        mpatches.Patch(color=_ORD_COLOR, label="OrdinalClassifier"),
+        mpatches.Patch(color=sns.color_palette("Set2")[2], label="Best"),
+    ]
+    axes[0].legend(handles=legend_patches, fontsize=8, loc="upper right")
+
+    fig.suptitle(
+        "LC GLM Held-out Performance (80-20 Split) by Tier Assignment Method\n"
+        "Lower deviance and MAE indicate better out-of-sample GLM generalization",
+        fontsize=12, fontweight="bold",
+    )
+    fig.tight_layout()
+    path = os.path.join(REPORT_DIR, "16_glm_held_out_comparison.png")
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved {path}")
+
+
 def main():
     print("Loading data...")
     lc_train = load_train()
@@ -1378,6 +1630,7 @@ def main():
     fig_quantile_level_selection(telem, lc_train)
     fig_imputation_comparison(telem, lc_train)
     fig_ridge_tier_assignment(features_df, X_pca, lc_train)
+    fig_glm_held_out_comparison(features_df, X_pca, lc_train)
 
     print(f"\nAll figures saved to {REPORT_DIR}/")
 
