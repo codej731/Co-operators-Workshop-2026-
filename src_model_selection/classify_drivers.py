@@ -692,10 +692,10 @@ def run_classification():
     print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
     for n_tiers in [4, 5, 6]:
         reg_labels, dev = _run_regressor(features_df, X, lc_train, n_tiers)
-        print(f"  Regressor k={n_tiers}: deviance = {dev:.4f}")
+        print(f"  Ridge Regressor k={n_tiers}: deviance = {dev:.4f}")
         results.append(
             {
-                "model": "Regressor",
+                "model": "Ridge Regressor",
                 "k": n_tiers,
                 "deviance": dev,
                 "labels": reg_labels.copy(),
@@ -758,7 +758,7 @@ def run_classification():
             )
         )
 
-        if best["model"] == "Regressor":
+        if best["model"] == "Ridge Regressor":
             reg_split = Ridge(alpha=1.0)
             reg_split.fit(X_tr, c_tr)
             tr_preds = reg_split.predict(X_tr)
