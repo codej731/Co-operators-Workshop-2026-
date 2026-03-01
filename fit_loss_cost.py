@@ -26,11 +26,12 @@ def run_model():
                  pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
                  vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
-    # NOTE: drv_sex1 (gender) is included in the formula above.  In many
-    # jurisdictions—including the EU (Test-Achats ruling, C-236/09, 2012)—
-    # using gender as an insurance pricing factor is prohibited.  Review
-    # local regulatory requirements before deploying this model and consider
-    # removing drv_sex1 if the intended market requires gender-neutral pricing.
+    # NOTE: drv_sex1 (biological sex) is included in the formula above.  In
+    # Ontario, Canada, sex is a permitted actuarial rating factor under the
+    # Insurance Act and FSRA guidelines, so this variable may be retained for
+    # Ontario-based deployment.  If the model is later deployed in jurisdictions
+    # where sex-based pricing is restricted (e.g., EU post Test-Achats ruling,
+    # C-236/09, 2012), drv_sex1 must be removed from the formula.
 
     # ------------------------------------------------------------------
     # Stratified 90-10 train-validation split for model validation.

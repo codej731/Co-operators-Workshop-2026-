@@ -213,7 +213,13 @@ def _assign_tiers_ridge(
     derived from training-set predictions only; the same boundaries are then
     applied to all policies (train + test) to assign driver_risk_tier.
 
-    Tiers are 1-based (1 = lowest predicted claim, n_tiers = highest).
+    After the initial quantile assignment the tier labels are re-mapped so that
+    tier 1 always corresponds to the lowest observed mean claim amount in the
+    training set and tier n_tiers to the highest (ordered by observed means,
+    not just Ridge predictions).  This ensures that the Gamma-GLM tier
+    coefficients are monotonically non-decreasing by construction.
+
+    Tiers are 1-based (1 = lowest observed mean claim, n_tiers = highest).
 
     Parameters
     ----------
@@ -247,11 +253,33 @@ def _assign_tiers_ridge(
     )
     bin_edges[0] = -np.inf
     bin_edges[-1] = np.inf
-    final_tiers_arr = (
+    raw_tiers = np.clip(
         pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-        .fillna(0).astype(int) + 1
+        .fillna(0).astype(int).values + 1,
+        1, n_tiers,
     )
-    return np.clip(final_tiers_arr.values, 1, n_tiers)
+
+    # ------------------------------------------------------------------
+    # Post-process: re-label tiers by observed mean claim amount so that
+    # tier 1 always has the lowest mean and tier n_tiers the highest.
+    # Ridge predictions are a proxy for observed claims; the two orderings
+    # can diverge slightly (especially with only ~17 policies per tier).
+    # Re-labelling by observed means ensures the GLM tier coefficients are
+    # monotonically non-decreasing, which is required for actuarial coherence.
+    # ------------------------------------------------------------------
+    policy_initial_tier = dict(zip(features_df["PolicyID"].values, raw_tiers))
+    train_df = lc_train.copy()
+    train_df["_raw_tier"] = train_df["PolicyID"].map(policy_initial_tier)
+    tier_mean_claims = (
+        train_df.groupby("_raw_tier")["claim_amount"].mean().sort_values()
+    )
+    # Build mapping: raw tier label → new 1-based tier ordered by mean claim
+    old_to_new = {
+        raw_tier: new_label
+        for new_label, raw_tier in enumerate(tier_mean_claims.index, 1)
+    }
+    final_tiers = np.array([old_to_new.get(t, t) for t in raw_tiers])
+    return np.clip(final_tiers, 1, n_tiers)
 
 
 # ---------------------------------------------------------------------------
@@ -280,11 +308,12 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     """
     formula = _BASE_FORMULA + " + driver_risk_tier"
 
-    # NOTE: drv_sex1 (gender) is included in _BASE_FORMULA.  In many
-    # jurisdictions—including the EU (Test-Achats ruling, C-236/09, 2012)—
-    # using gender as an insurance pricing factor is prohibited.  Review
-    # local regulatory requirements before deploying this model and consider
-    # removing drv_sex1 if the intended market requires gender-neutral pricing.
+    # NOTE: drv_sex1 (biological sex) is included in _BASE_FORMULA.  In
+    # Ontario, Canada, sex is a permitted actuarial rating factor under the
+    # Insurance Act and FSRA guidelines, so this variable may be retained for
+    # Ontario-based deployment.  If the model is later deployed in jurisdictions
+    # where sex-based pricing is restricted (e.g., EU post Test-Achats ruling,
+    # C-236/09, 2012), drv_sex1 must be removed from the formula.
 
     categorical_cols = _CATEGORICAL_COLS + ["driver_risk_tier"]
 

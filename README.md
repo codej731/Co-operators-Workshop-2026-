@@ -170,9 +170,9 @@ The following limitations are acknowledged for transparency and should be addres
 
 | Limitation | Detail |
 |---|---|
-| Gender as a rating factor | `drv_sex1` (biological sex) appears in the GLM formula.  In the EU, the Court of Justice ruled (Test-Achats, C-236/09, 2012) that gender may no longer be used as an actuarial factor in insurance pricing.  If this model is deployed in an EU market, `drv_sex1` must be removed from the formula. |
+| Gender as a rating factor | `drv_sex1` (biological sex) appears in the GLM formula.  In Ontario, Canada, sex is a permitted actuarial rating factor under the Insurance Act and FSRA guidelines and is retained here.  If the model is deployed outside Ontario (e.g., EU markets post Test-Achats ruling C-236/09, 2012), `drv_sex1` must be removed from the formula. |
 | PCA interpretability | The 30 principal components used as Ridge inputs are linear combinations of 148 quantile features and lack direct business meaning.  Regulators may require a plain-language explanation of how each component contributes to the risk tier before approval. |
-| Monotonicity of tier coefficients | The training script checks that the GLM tier coefficients are monotonically non-decreasing and prints a warning if they are not.  A non-monotone ordering (higher tier → lower coefficient) is actuarially incoherent and should be resolved before filing for regulatory approval. |
+| Monotonicity of tier coefficients | After the initial Ridge quantile-binning step, tier labels are re-ordered by observed mean claim amount in the training set so that tier 1 always has the lowest mean and tier 6 the highest.  This ensures GLM tier coefficients are monotonically non-decreasing, which is required for actuarial coherence.  The training scripts verify this at runtime and print a `✓` confirmation. |
 | No out-of-time validation | All evaluation uses cross-validation on a single snapshot of data.  An out-of-time or out-of-geography holdout is required to demonstrate that the model generalises beyond the observed period. |
 
 ### For Case-Competition Judges

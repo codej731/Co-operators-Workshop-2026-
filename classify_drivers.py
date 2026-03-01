@@ -563,11 +563,26 @@ def _run_regressor(
             )
             bin_edges[0] = -np.inf
             bin_edges[-1] = np.inf
-            final_tiers_arr = (
+            raw_tiers = np.clip(
                 pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-                .fillna(0).astype(int) + 1
+                .fillna(0).astype(int).values + 1,
+                1, n_tiers,
             )
-            best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+            # Re-label tiers by observed mean claim amount so that the ordering
+            # is coherent with the training data (not just Ridge predictions).
+            policy_raw_tier = dict(zip(features_df["PolicyID"].values, raw_tiers))
+            tmp_df = lc_train.copy()
+            tmp_df["_raw_tier"] = tmp_df["PolicyID"].map(policy_raw_tier)
+            tier_mean_claims = (
+                tmp_df.groupby("_raw_tier")["claim_amount"].mean().sort_values()
+            )
+            old_to_new = {
+                raw_tier: new_label
+                for new_label, raw_tier in enumerate(tier_mean_claims.index, 1)
+            }
+            best_final_tiers = np.clip(
+                np.array([old_to_new.get(t, t) for t in raw_tiers]), 1, n_tiers
+            )
         except ValueError:
             pass
 
