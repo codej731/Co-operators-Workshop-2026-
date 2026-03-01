@@ -3,7 +3,24 @@
 Classifies the 105 policies into risk tiers (1–6) using per-policy behavioral
 features engineered from raw telematics records.  Both an unsupervised and a
 supervised approach are evaluated; the configuration with the lowest Gamma-GLM
-deviance on the training loss-cost data is selected.
+**test-set** deviance is selected.
+
+Model-selection objective
+-------------------------
+Each candidate configuration is scored using the **test error of the GLM**
+rather than its training deviance.  The three-part evaluation loop is:
+
+1. **Predict risk tier** – assign each training policy to a risk tier using
+   the candidate model (KMeans / GMM / GBClassifier / Ridge / SemiSupervised).
+2. **Fit and predict on the GLM** – fit the fixed Gamma-GLM (including
+   ``driver_risk_tier`` as a covariate) on 80 % of the loss-cost training
+   policies, then predict on the held-out 20 %.
+3. **Update weights** – record the Gamma deviance on the test split as the
+   objective; the configuration with the lowest test deviance is selected.
+
+This avoids in-sample inflation: the GLM is evaluated on data it was not
+trained on, giving an unbiased estimate of how well each tier assignment
+generalises.
 
 Unsupervised path
 -----------------
@@ -18,12 +35,12 @@ Unsupervised path
 
 3. Model comparison – KMeans and Gaussian-Mixture models are fitted with
    k ∈ {4, 5, 6} clusters on the PCA components.  Each configuration is
-   scored by Gamma-GLM deviance.
+   scored by Gamma-GLM test-set deviance (step 2 of the objective loop).
 
 4. Cluster ordering – within the winning configuration the mapping of raw
    cluster labels to ordered risk tiers (1 = safest, k = riskiest) is
-   chosen by exhaustive permutation search over the GLM deviance objective
-   (at most 720 permutations for k = 6).
+   chosen by exhaustive permutation search over the GLM test-set deviance
+   objective (at most 720 permutations for k = 6).
 
 Supervised path
 ---------------
@@ -36,8 +53,8 @@ Three supervised / semi-supervised families are compared:
 **GradientBoostingClassifier (GBClassifier)**
 1. Mean claim amount per policy is quantile-binned into k ∈ {4, 5, 6} tiers.
 2. Model selection uses *stratified* 5-fold CV (`StratifiedKFold`): OOF tier
-   predictions are collected and GLM deviance is computed on those OOF
-   predictions, giving an unbiased score without in-sample inflation.
+   predictions are collected and then scored by the GLM test-set deviance
+   objective (fit on 80 % of LC training policies, predict on held-out 20 %).
 3. The final classifier is retrained on all 105 training policies.
 
 **Ridge regressor**
@@ -155,6 +172,93 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
     return result.deviance
 
 
+def _glm_test_deviance(
+    df: pd.DataFrame, extra_cats: list[str] | None = None
+) -> float:
+    """Fit Gamma-GLM on a training split and return test-set Gamma deviance.
+
+    This is the main model-selection objective.  The three-part evaluation
+    loop is:
+
+    1. **Predict risk tier** – handled by the calling function.
+    2. **Fit and predict on the GLM** – fit the GLM on 80 % of the
+       (policy-level) LC training data, then predict on the held-out 20 %.
+    3. **Return test deviance** – the Gamma deviance on the test split is
+       used to select the best configuration.
+
+    The split is at the *policy* level (not at the row level) to prevent
+    rows from the same policy from appearing in both train and test.
+
+    Parameters
+    ----------
+    df:
+        Loss-cost training data with ``PolicyID``, ``claim_amount``, and all
+        GLM covariates.
+    extra_cats:
+        Additional categorical columns to include in the GLM formula
+        (e.g. ``["driver_risk_tier"]``).
+
+    Returns
+    -------
+    float
+        Gamma deviance on the held-out test split (lower is better).
+    """
+    df = df.copy()
+    cats = _CATEGORICAL_COLS + (extra_cats or [])
+    for col in cats:
+        df[col] = df[col].astype("category")
+
+    formula = _BASE_FORMULA
+    if extra_cats:
+        formula += " + " + " + ".join(extra_cats)
+
+    # Split at the policy level to prevent data leakage.
+    # Stratify by driver_risk_tier when available so each tier is represented
+    # in both the training and test portions.
+    unique_policies = df["PolicyID"].unique()
+    if "driver_risk_tier" in df.columns:
+        policy_tier = df.groupby("PolicyID")["driver_risk_tier"].first()
+        stratify = policy_tier.loc[unique_policies].values
+    else:
+        stratify = None
+
+    train_policies, test_policies = train_test_split(
+        unique_policies,
+        test_size=0.2,
+        random_state=42,
+        stratify=stratify,
+    )
+    df_train = df[df["PolicyID"].isin(train_policies)]
+    df_test = df[df["PolicyID"].isin(test_policies)]
+
+    model = smf.glm(
+        formula=formula,
+        data=df_train,
+        family=sm.families.Gamma(link=sm.families.links.Log()),
+    )
+    result = model.fit(disp=False)
+
+    test_preds = np.asarray(result.predict(df_test))
+    test_actuals = df_test["claim_amount"].values
+    valid = (test_actuals > 0) & (test_preds > 0)
+    if not valid.any():
+        warnings.warn(
+            "_glm_test_deviance: no valid (positive) predictions on test split; "
+            "returning inf.  Check data and GLM specification.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return float("inf")
+
+    # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
+    return float(
+        2.0 * np.sum(
+            np.log(test_preds[valid] / test_actuals[valid])
+            + (test_actuals[valid] - test_preds[valid]) / test_preds[valid]
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Feature engineering
 # ---------------------------------------------------------------------------
@@ -249,12 +353,13 @@ def compare_imputation(
     n_splits: int = 5,
     n_repeats: int = 3,
 ) -> dict:
-    """Compare median vs KNN imputation via cross-validated GLM deviance.
+    """Compare median vs KNN imputation via GLM test-set deviance.
 
     Uses :class:`~sklearn.model_selection.RepeatedKFold` on the 105 training
     policies to produce out-of-fold (OOF) tier assignments for each imputation
-    strategy.  Gamma-GLM deviance is computed on the OOF assignments so the
-    comparison is unbiased (no in-sample inflation).
+    strategy.  The GLM test-set deviance (fit on 80 % of policies, evaluated
+    on the held-out 20 %) is used as the objective so the comparison is
+    unbiased.
 
     Parameters
     ----------
@@ -312,7 +417,7 @@ def compare_imputation(
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
         try:
-            dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+            dev = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
         except Exception:
             dev = float("inf")
         results[strategy] = dev
@@ -335,7 +440,7 @@ def _deviance_for_ordering(
     features_df: pd.DataFrame,
     lc_train: pd.DataFrame,
 ) -> float:
-    """Evaluate GLM deviance for a given cluster-to-tier permutation."""
+    """Evaluate GLM test-set deviance for a given cluster-to-tier permutation."""
     label_to_tier = {orig: tier + 1 for tier, orig in enumerate(perm)}
     policy_tier = {
         pid: label_to_tier[lab]
@@ -344,7 +449,7 @@ def _deviance_for_ordering(
     df = lc_train.copy()
     df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
     try:
-        return _fit_glm(df, extra_cats=["driver_risk_tier"])
+        return _glm_test_deviance(df, extra_cats=["driver_risk_tier"])
     except Exception:
         return float("inf")
 
@@ -354,7 +459,7 @@ def optimise_ordering(
     features_df: pd.DataFrame,
     lc_train: pd.DataFrame,
 ) -> dict:
-    """Find the cluster-to-tier mapping that minimises GLM deviance."""
+    """Find the cluster-to-tier mapping that minimises GLM test-set deviance."""
     unique_labels = sorted(set(raw_labels))
     n = len(unique_labels)
 
@@ -402,10 +507,10 @@ def _run_supervised(
     """Assign risk tiers using a supervised gradient-boosting classifier.
 
     **Model selection** uses stratified k-fold cross-validation to generate
-    out-of-fold (OOF) tier predictions for all training policies.  The
-    Gamma-GLM deviance is evaluated on those OOF predictions, giving an
-    *unbiased* estimate suitable for comparison against the unsupervised
-    candidates.
+    out-of-fold (OOF) tier predictions for all training policies.  The GLM
+    test-set deviance (fit on 80 % of the LC training policies, evaluated on
+    the held-out 20 %) is then used as the objective, giving an unbiased
+    estimate suitable for comparison against the unsupervised candidates.
 
     **Final model** is trained on *all* training policies (once the best
     configuration has been selected) and is used to predict tiers for every
@@ -432,7 +537,7 @@ def _run_supervised(
         Tier (1-based) predicted by the final model trained on all training
         policies, for every policy in ``features_df``.
     cv_deviance : float
-        GLM deviance computed on OOF predictions (used for model selection).
+        GLM test-set deviance on OOF predictions (used for model selection).
     """
     # Mean claim amount per training policy → supervised tier labels
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
@@ -457,12 +562,12 @@ def _run_supervised(
         clf_cv.fit(X_train_all[train_idx], tier_labels[train_idx])
         oof_tiers[val_idx] = clf_cv.predict(X_train_all[val_idx])
 
-    # GLM deviance on OOF predictions (the score used for model selection)
+    # GLM test-set deviance on OOF predictions (the score used for model selection)
     policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
     df_oof = lc_train.copy()
     df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
     try:
-        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        cv_deviance = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
     except Exception:
         cv_deviance = float("inf")
 
@@ -518,7 +623,7 @@ def _run_regressor(
         Tier (1-based) for every policy in ``features_df`` from the final
         Ridge model trained on all training policies.
     cv_deviance : float
-        GLM deviance on averaged OOF tier predictions.
+        GLM test-set deviance on averaged OOF tier predictions.
     """
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
@@ -560,7 +665,7 @@ def _run_regressor(
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
         try:
-            best_cv_dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+            best_cv_dev = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
         except Exception:
             best_cv_dev = float("inf")
 
@@ -634,7 +739,7 @@ def _run_semisupervised(
         Tier (1-based) for every policy from the final model trained on all
         training policies.
     cv_deviance : float
-        GLM deviance on averaged OOF tier predictions.
+        GLM test-set deviance on averaged OOF tier predictions.
     """
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
@@ -676,7 +781,7 @@ def _run_semisupervised(
         policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
-        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        cv_deviance = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
     except Exception:
         cv_deviance = float("inf")
 
@@ -713,14 +818,14 @@ def run_classification():
     lc_test = load_test()
 
     # ------------------------------------------------------------------
-    # Select imputation strategy via cross-validated GLM deviance
+    # Select imputation strategy via GLM test-set deviance
     # ------------------------------------------------------------------
     print("\nComparing imputation strategies (median vs KNN)...")
     imputation_results = compare_imputation(telem, lc_train)
     winner_impute = imputation_results["winner"]
     print(
-        f"  Median imputation CV deviance : {imputation_results['median']:.4f}\n"
-        f"  KNN imputation   CV deviance : {imputation_results['knn']:.4f}\n"
+        f"  Median imputation test deviance : {imputation_results['median']:.4f}\n"
+        f"  KNN imputation   test deviance  : {imputation_results['knn']:.4f}\n"
         f"  → Using '{winner_impute}' imputation for final pipeline."
     )
 
@@ -751,8 +856,8 @@ def run_classification():
     # ------------------------------------------------------------------
     # Model comparison: KMeans vs GaussianMixture × k ∈ {4, 5, 6}
     # plus Supervised (GradientBoosting) × k ∈ {4, 5, 6}.
-    # For each config, fit the GLM with the resulting risk tiers and
-    # record deviance.
+    # For each config, assign risk tiers, fit GLM on 80% of LC training
+    # policies, predict on held-out 20%, and record test deviance.
     # ------------------------------------------------------------------
     print("\nComparing clustering models...")
     results = []
@@ -778,7 +883,7 @@ def run_classification():
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
             try:
-                dev = _fit_glm(df, extra_cats=["driver_risk_tier"])
+                dev = _glm_test_deviance(df, extra_cats=["driver_risk_tier"])
             except Exception as exc:
                 print(f"  {model_name} k={n_clusters}: FAILED – {exc}")
                 dev = float("inf")
