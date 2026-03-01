@@ -42,17 +42,17 @@ Each trip record contains timestamped readings from the vehicle's on-board senso
 
 ### 2. Feature Engineering – Quantile-Vector Encoding
 
-Rather than summarising each signal with a single statistic (e.g. mean speed), the **entire distribution** of each signal is captured per driver using a 21-point quantile grid: 0%, 5%, 10%, …, 100%.  This gives 21 features per signal × 8 signals + 1 trip-count feature = **169 features per driver**.
+Rather than summarising each signal with a single statistic (e.g. mean speed), the **entire distribution** of each signal is captured per driver using a 21-point quantile grid: 0%, 5%, 10%, …, 100%.  This gives 21 features per signal × 9 signals + 1 trip-count feature = **190 features per driver**.
 
 **Why quantiles?**  A single mean value cannot distinguish, for example, a driver who occasionally drives very fast from one who drives at a consistently moderate speed.  The full quantile vector preserves the shape of the distribution, allowing the model to identify risky tail behaviour.
 
 ### 3. Dimensionality Reduction – PCA
 
-The 169-dimensional quantile feature matrix is standardised (zero mean, unit variance) and reduced to **30 principal components (PCs)** using Principal Component Analysis (PCA).
+The 190-dimensional quantile feature matrix is standardised (zero mean, unit variance) and reduced to **30 principal components (PCs)** using Principal Component Analysis (PCA).
 
 **Interpreting the PCA components for regulators:**
 
-PCA finds linear combinations of the original 169 quantile features that capture the most variance across drivers.  The components are not individually labelled, but they can be interpreted as follows:
+PCA finds linear combinations of the original 190 quantile features that capture the most variance across drivers.  The components are not individually labelled, but they can be interpreted as follows:
 
 - **PC1 (largest variance)** typically captures overall driving *intensity* – drivers with high PC1 scores tend to have higher speeds, higher RPM, and more aggressive acceleration/braking patterns.
 - **PC2** typically captures a contrast between different *types* of risky behaviour, e.g. high-throttle / high-RPM driving versus hard-braking / high-z-acceleration driving.
@@ -171,7 +171,7 @@ The following limitations are acknowledged for transparency and should be addres
 | Limitation | Detail |
 |---|---|
 | Gender as a rating factor | `drv_sex1` (biological sex) appears in the GLM formula.  In Ontario, Canada, sex is a permitted actuarial rating factor under the Insurance Act and FSRA guidelines and is retained here.  If the model is deployed outside Ontario (e.g., EU markets post Test-Achats ruling C-236/09, 2012), `drv_sex1` must be removed from the formula. |
-| PCA interpretability | The 30 principal components used as Ridge inputs are linear combinations of 169 quantile features and lack direct business meaning.  Regulators may require a plain-language explanation of how each component contributes to the risk tier before approval. |
+| PCA interpretability | The 30 principal components used as Ridge inputs are linear combinations of 190 quantile features and lack direct business meaning.  Regulators may require a plain-language explanation of how each component contributes to the risk tier before approval. |
 | Monotonicity of tier coefficients | After the initial Ridge quantile-binning step, tier labels are re-ordered by observed mean claim amount in the training set so that tier 1 always has the lowest mean and tier 6 the highest.  This ensures GLM tier coefficients are monotonically non-decreasing, which is required for actuarial coherence.  The training scripts verify this at runtime and print a `✓` confirmation. |
 | No out-of-time validation | All evaluation uses cross-validation on a single snapshot of data.  An out-of-time or out-of-geography holdout is required to demonstrate that the model generalises beyond the observed period. |
 

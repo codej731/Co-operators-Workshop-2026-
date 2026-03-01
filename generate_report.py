@@ -151,11 +151,14 @@ def build_pca_space(telem, lc_train):
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
+        x, y, z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(x**2 + y**2 + z**2)
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "x_accel":     grp["x"],
-            "y_accel":     grp["y"],
-            "z_accel":     grp["z"],
+            "x_accel":     x,
+            "y_accel":     y,
+            "z_accel":     z,
+            "accel_mag":   accel_mag,
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],
@@ -167,7 +170,6 @@ def build_pca_space(telem, lc_train):
                 row[f"{sig_name}_q{int(round(level * 100)):03d}"] = q
         row["n_trips"] = grp["tripID"].nunique()
         records.append(row)
-
     features_df = pd.DataFrame(records)
     num_cols = [c for c in features_df.columns if c != "PolicyID"]
     features_df[num_cols] = features_df[num_cols].fillna(features_df[num_cols].median())
@@ -1000,11 +1002,14 @@ def fig_quantile_level_selection(telem, lc_train):
         records = []
         for policy_id, grp in telem.groupby("PolicyID"):
             row: dict = {"PolicyID": policy_id}
+            x, y, z = grp["x"], grp["y"], grp["z"]
+            accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
                 "speed":       grp["gps_speed_kph"],
-                "x_accel":     grp["x"],
-                "y_accel":     grp["y"],
-                "z_accel":     grp["z"],
+                "x_accel":     x,
+                "y_accel":     y,
+                "z_accel":     z,
+                "accel_mag":   accel_mag,
                 "rpm":         grp["rpm"],
                 "engine_load": grp["engine_load"],
                 "throttle":    grp["throttle_pos"],
@@ -1133,11 +1138,14 @@ def fig_imputation_comparison(telem, lc_train):
         records = []
         for policy_id, grp in telem.groupby("PolicyID"):
             row: dict = {"PolicyID": policy_id}
+            x, y, z = grp["x"], grp["y"], grp["z"]
+            accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
                 "speed":       grp["gps_speed_kph"],
-                "x_accel":     grp["x"],
-                "y_accel":     grp["y"],
-                "z_accel":     grp["z"],
+                "x_accel":     x,
+                "y_accel":     y,
+                "z_accel":     z,
+                "accel_mag":   accel_mag,
                 "rpm":         grp["rpm"],
                 "engine_load": grp["engine_load"],
                 "throttle":    grp["throttle_pos"],

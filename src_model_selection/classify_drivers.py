@@ -96,8 +96,8 @@ DATA_DIR = "data"
 # Resolution of the quantile grid used to represent each signal's distribution.
 # np.linspace(0, 1, 21) produces 21 evenly-spaced quantile *points*
 # (0%, 5%, 10%, …, 100%), which define 20 equal-width intervals.
-# Each of the 8 signals therefore contributes 21 features to the feature
-# matrix (one per quantile point), for a total of 8 × 21 + 1 = 169 features
+# Each of the 9 signals therefore contributes 21 features to the feature
+# matrix (one per quantile point), for a total of 9 × 21 + 1 = 190 features
 # (including n_trips).  The 5%-step grid (20 intervals / 21 points) was
 # chosen by comparing Ridge-regression OOF deviance across 8 candidate
 # resolutions; coarser grids lose distributional detail, finer grids add
@@ -168,8 +168,8 @@ def engineer_features(
     That grid has **21 quantile points** (0 %, 5 %, 10 %, …, 100 %), which
     define 20 equal-width intervals.  Each signal therefore contributes **21
     features** to the feature matrix (one numeric value per quantile point).
-    With 8 signals this gives 8 × 21 = 168 distributional features, plus the
-    scalar ``n_trips`` count = **169 features per policy**.
+    With 9 signals this gives 9 × 21 = 189 distributional features, plus the
+    scalar ``n_trips`` count = **190 features per policy**.
 
     No individual quantile is chosen as "the important one"; the full shape
     is represented uniformly and PCA (applied in the main pipeline) learns
@@ -180,6 +180,7 @@ def engineer_features(
       - x-axis acceleration
       - y-axis acceleration
       - z-axis acceleration
+      - accelerometer magnitude (L2-norm of x, y, z)
       - rpm
       - engine_load
       - throttle_pos
@@ -204,11 +205,15 @@ def engineer_features(
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
 
+        x, y, z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(x**2 + y**2 + z**2)
+
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "x_accel":     grp["x"],
-            "y_accel":     grp["y"],
-            "z_accel":     grp["z"],
+            "x_accel":     x,
+            "y_accel":     y,
+            "z_accel":     z,
+            "accel_mag":   accel_mag,
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],

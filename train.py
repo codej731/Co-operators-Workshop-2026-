@@ -114,18 +114,22 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
     evenly-spaced quantile grid (_QUANTILE_LEVELS = np.linspace(0, 1, 21)).
     That grid has 21 quantile points (0%, 5%, ..., 100%), which define 20
     equal-width intervals.  Each signal therefore contributes 21 features to
-    the feature matrix.  With 8 signals this gives 8 × 21 = 168 distributional
-    features, plus the scalar n_trips count = 169 features per policy.
+    the feature matrix.  With 9 signals this gives 9 × 21 = 189 distributional
+    features, plus the scalar n_trips count = 190 features per policy.
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
 
+        x, y, z = grp["x"], grp["y"], grp["z"]
+        accel_mag = np.sqrt(x**2 + y**2 + z**2)
+
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "x_accel":     grp["x"],
-            "y_accel":     grp["y"],
-            "z_accel":     grp["z"],
+            "x_accel":     x,
+            "y_accel":     y,
+            "z_accel":     z,
+            "accel_mag":   accel_mag,
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],
