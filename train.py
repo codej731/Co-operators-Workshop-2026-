@@ -63,9 +63,9 @@ warnings.filterwarnings("ignore")
 # Chosen model configuration
 # ---------------------------------------------------------------------------
 
-# Model family: "Regressor" uses Ridge regression directly on PCA features to
+# Model family: "Ridge" uses Ridge regression directly on PCA features to
 # predict mean claim amounts, then quantile-bins the predictions into k tiers.
-CHOSEN_MODEL: str = "Regressor"
+CHOSEN_MODEL: str = "Ridge"
 
 # Number of risk tiers produced by the chosen model.
 CHOSEN_K: int = 6
@@ -310,7 +310,7 @@ def main():
     # ------------------------------------------------------------------
     print(f"\nAssigning risk tiers ({CHOSEN_MODEL}, k={CHOSEN_K})...")
 
-    if CHOSEN_MODEL == "Regressor":
+    if CHOSEN_MODEL == "Ridge":
         final_tiers = _assign_tiers_ridge(
             features_df, X, lc_train, CHOSEN_K
         )
@@ -346,7 +346,9 @@ def main():
     print("\nFitting Gamma-GLM...")
     _result, lc_test_pred = _fit_and_predict_glm(lc_train, lc_test)
 
-    lc_test_pred.to_csv(f"{DATA_DIR}/LC_test_predictions.csv", index=False)
+    lc_test_pred[["PolicyID", "predicted_claim_amount"]].rename(
+        columns={"predicted_claim_amount": "claim_amount"}
+    ).to_csv(f"{DATA_DIR}/LC_test_predictions.csv", index=False)
     print("\nTest-set predictions saved to data/LC_test_predictions.csv")
 
     print("\nTraining complete.")

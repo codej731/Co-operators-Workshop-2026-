@@ -43,12 +43,11 @@ import pandas as pd
 import seaborn as sns
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
-from sklearn.base import clone as _sklearn_clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.impute import KNNImputer
-from sklearn.linear_model import ElasticNet, Ridge
+from sklearn.linear_model import Ridge
 from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import RepeatedKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
@@ -359,39 +358,31 @@ def fig_model_selection(features_df, X_pca, lc_train):
         model_deviances.append((f"GBClassifier\nk={n_tiers}", dev))
 
     # ------------------------------------------------------------------
-    # Ordinal regressors: Ridge + ElasticNet + GBRegressor (RepeatedKFold 5×3)
+    # Ordinal regression: Ridge only (RepeatedKFold 5×3)
     # ------------------------------------------------------------------
     rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
     for n_tiers in [4, 5, 6]:
-        best_dev_reg = float("nan")
-        for reg_proto in [
-            Ridge(alpha=1.0),
-            ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
-            GradientBoostingRegressor(n_estimators=100, random_state=42),
-        ]:
-            oof_sum = np.zeros(n_tr)
-            oof_count = np.zeros(n_tr)
-            for train_idx, val_idx in rkf.split(X_train):
-                reg_fold = _sklearn_clone(reg_proto)
-                reg_fold.fit(X_train[train_idx], claims_train[train_idx])
-                oof_sum[val_idx] += reg_fold.predict(X_train[val_idx])
-                oof_count[val_idx] += 1
-            oof_preds = oof_sum / oof_count
-            try:
-                oof_tiers = (
-                    pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                    .astype(int) + 1
-                )
-                policy_tier = dict(zip(policy_ids_train, oof_tiers))
-                df = lc_train.copy()
-                df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
-                dev = _fit_glm(df, _FULL_FORMULA,
-                               extra_cats=["driver_risk_tier"]).deviance
-            except (np.linalg.LinAlgError, ValueError):
-                dev = float("nan")
-            if np.isnan(best_dev_reg) or (not np.isnan(dev) and dev < best_dev_reg):
-                best_dev_reg = dev
-        model_deviances.append((f"Regressor\nk={n_tiers}", best_dev_reg))
+        oof_sum = np.zeros(n_tr)
+        oof_count = np.zeros(n_tr)
+        for train_idx, val_idx in rkf.split(X_train):
+            reg_fold = Ridge(alpha=1.0)
+            reg_fold.fit(X_train[train_idx], claims_train[train_idx])
+            oof_sum[val_idx] += reg_fold.predict(X_train[val_idx])
+            oof_count[val_idx] += 1
+        oof_preds = oof_sum / oof_count
+        try:
+            oof_tiers = (
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+                .astype(int) + 1
+            )
+            policy_tier = dict(zip(policy_ids_train, oof_tiers))
+            df = lc_train.copy()
+            df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
+            dev = _fit_glm(df, _FULL_FORMULA,
+                           extra_cats=["driver_risk_tier"]).deviance
+        except (np.linalg.LinAlgError, ValueError):
+            dev = float("nan")
+        model_deviances.append((f"Ridge\nk={n_tiers}", dev))
 
     # ------------------------------------------------------------------
     # Semi-supervised: GMM probs → Ridge (RepeatedKFold 5×3)
@@ -434,7 +425,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         + ["#ffb347"] * 3             # KMeans k=4,5,6
         + ["#90ee90"] * 3             # GMM k=4,5,6
         + ["#c0c0c0"] * 3             # GBClassifier k=4,5,6
-        + ["#c9b8d8"] * 3             # Regressor k=4,5,6
+        + ["#c9b8d8"] * 3             # Ridge k=4,5,6
         + ["#80cbc4"] * 3             # SemiSup k=4,5,6
     )
     valid_deviances = [d for d in deviances if not np.isnan(d)]
@@ -468,7 +459,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         mpatches.Patch(color="#ffb347", label="KMeans (unsupervised)"),
         mpatches.Patch(color="#90ee90", label="GMM (unsupervised)"),
         mpatches.Patch(color="#c0c0c0", label="GBClassifier (StratifiedKFold)"),
-        mpatches.Patch(color="#c9b8d8", label="Regressor (RepeatedKFold)"),
+        mpatches.Patch(color="#c9b8d8", label="Ridge (RepeatedKFold)"),
         mpatches.Patch(color="#80cbc4", label="GMM→Ridge semi-supervised"),
         mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner"),
     ]

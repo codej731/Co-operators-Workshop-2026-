@@ -41,7 +41,9 @@ def run_model():
             LC_test_data[col] = LC_test_data[col].astype("category")
 
     LC_test_data["predicted_claim_amount"] = result.predict(LC_test_data)
-    LC_test_data.to_csv("data/LC_test_predictions.csv", index=False)
+    LC_test_data[["PolicyID", "predicted_claim_amount"]].rename(
+        columns={"predicted_claim_amount": "claim_amount"}
+    ).to_csv("data/LC_test_predictions.csv", index=False)
     print("\nTest-set predictions saved to data/LC_test_predictions.csv")
 
 
