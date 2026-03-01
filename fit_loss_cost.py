@@ -14,6 +14,7 @@ def run_model():
         "pol_payd",
         "pol_usage",
         "drv_sex1",
+        "drv_drv2",
         "vh_fuel",
         "vh_type",
         "driver_risk_tier",
@@ -24,7 +25,7 @@ def run_model():
 
     formula = """claim_amount ~ pol_no_claims_discount + pol_pay_freq + 
                  pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
-                 vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
+                 drv_drv2 + vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
     # NOTE: drv_sex1 (biological sex) is included in the formula above.  In
     # Ontario, Canada, sex is a permitted actuarial rating factor under the
