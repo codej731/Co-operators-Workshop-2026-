@@ -12,9 +12,10 @@ Chosen model
 ------------
 After running model selection (src_model_selection/classify_drivers.py), the
 **Ridge** regressor with **k = 6** tiers is used here.  Ridge regression
-predicts continuous mean claim amounts from the 30 PCA components; training-
-set predictions are quantile-binned into k equal-sized risk tiers, and the
-same bin edges are applied to all policies (train + test).
+predicts log mean claim amounts from the 30 PCA components, aligning with the
+log-link Gamma-GLM used downstream; training-set predictions are
+quantile-binned into k equal-sized risk tiers, and the same bin edges are
+applied to all policies (train + test).
 
 This replaces the previous GMM + Ridge semi-supervised approach, which added
 the GMM soft membership probabilities as extra features before regression.
@@ -26,7 +27,7 @@ Pipeline steps
 1. Load raw telematics data and loss-cost CSVs.
 2. Engineer per-policy features (quantile-encoded signal distributions).
 3. Standardise features and apply PCA (30 components).
-4. Train a Ridge regressor on PCA features to predict mean claim amount.
+4. Train a Ridge regressor on PCA features to predict log mean claim amount.
 5. Quantile-bin training predictions into k risk tiers; apply the same bin
    edges to all policies (train + test) to assign driver_risk_tier.
 6. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
@@ -113,20 +114,18 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
     evenly-spaced quantile grid (_QUANTILE_LEVELS = np.linspace(0, 1, 21)).
     That grid has 21 quantile points (0%, 5%, ..., 100%), which define 20
     equal-width intervals.  Each signal therefore contributes 21 features to
-    the feature matrix.  With 7 signals this gives 7 × 21 = 147 distributional
-    features, plus the scalar n_trips count = 148 features per policy.
+    the feature matrix.  With 8 signals this gives 8 × 21 = 168 distributional
+    features, plus the scalar n_trips count = 169 features per policy.
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
 
-        x, y, z = grp["x"], grp["y"], grp["z"]
-        accel_mag = np.sqrt(x**2 + y**2 + z**2)
-
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "accel_mag":   accel_mag,
-            "z_accel":     z,
+            "x_accel":     grp["x"],
+            "y_accel":     grp["y"],
+            "z_accel":     grp["z"],
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],
@@ -208,10 +207,11 @@ def _assign_tiers_ridge(
     """Assign risk tiers using Ridge regression on PCA features.
 
     A Ridge regressor is trained on the PCA features of the training policies
-    to predict each policy's mean claim amount.  The continuous predictions
-    are quantile-binned into n_tiers equal-sized groups using boundaries
-    derived from training-set predictions only; the same boundaries are then
-    applied to all policies (train + test) to assign driver_risk_tier.
+    to predict each policy's log mean claim amount, aligning with the log-link
+    Gamma-GLM used downstream.  The continuous predictions are quantile-binned
+    into n_tiers equal-sized groups using boundaries derived from training-set
+    predictions only; the same boundaries are then applied to all policies
+    (train + test) to assign driver_risk_tier.
 
     After the initial quantile assignment the tier labels are re-mapped so that
     tier 1 always corresponds to the lowest observed mean claim amount in the
@@ -243,8 +243,10 @@ def _assign_tiers_ridge(
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
+    # Train Ridge on log(claim_amount) to align with the log-link Gamma-GLM
+    # distributional assumptions and produce a more symmetric regression target.
     reg = Ridge(alpha=1.0)
-    reg.fit(X_train, claims_train)
+    reg.fit(X_train, np.log(claims_train))
     all_preds = reg.predict(X)
 
     # Derive tier boundaries from training predictions only

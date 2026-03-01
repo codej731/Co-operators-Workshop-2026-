@@ -98,8 +98,8 @@ DATA_DIR = "data"
 # Resolution of the quantile grid used to represent each signal's distribution.
 # np.linspace(0, 1, 21) produces 21 evenly-spaced quantile *points*
 # (0%, 5%, 10%, …, 100%), which define 20 equal-width intervals.
-# Each of the 7 signals therefore contributes 21 features to the feature
-# matrix (one per quantile point), for a total of 7 × 21 + 1 = 148 features
+# Each of the 8 signals therefore contributes 21 features to the feature
+# matrix (one per quantile point), for a total of 8 × 21 + 1 = 169 features
 # (including n_trips).  The 5%-step grid (20 intervals / 21 points) was
 # chosen by comparing Ridge-regression OOF deviance across 8 candidate
 # resolutions; coarser grids lose distributional detail, finer grids add
@@ -170,8 +170,8 @@ def engineer_features(
     That grid has **21 quantile points** (0 %, 5 %, 10 %, …, 100 %), which
     define 20 equal-width intervals.  Each signal therefore contributes **21
     features** to the feature matrix (one numeric value per quantile point).
-    With 7 signals this gives 7 × 21 = 147 distributional features, plus the
-    scalar ``n_trips`` count = **148 features per policy**.
+    With 8 signals this gives 8 × 21 = 168 distributional features, plus the
+    scalar ``n_trips`` count = **169 features per policy**.
 
     No individual quantile is chosen as "the important one"; the full shape
     is represented uniformly and PCA (applied in the main pipeline) learns
@@ -179,8 +179,9 @@ def engineer_features(
 
     Signals encoded:
       - gps_speed_kph
-      - accelerometer magnitude (L2-norm of x, y, z)
-      - z-axis acceleration (captures braking / acceleration direction)
+      - x-axis acceleration
+      - y-axis acceleration
+      - z-axis acceleration
       - rpm
       - engine_load
       - throttle_pos
@@ -205,13 +206,11 @@ def engineer_features(
     for policy_id, grp in telem.groupby("PolicyID"):
         row: dict = {"PolicyID": policy_id}
 
-        x, y, z = grp["x"], grp["y"], grp["z"]
-        accel_mag = np.sqrt(x**2 + y**2 + z**2)
-
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "accel_mag":   accel_mag,
-            "z_accel":     z,
+            "x_accel":     grp["x"],
+            "y_accel":     grp["y"],
+            "z_accel":     grp["z"],
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],
@@ -289,7 +288,7 @@ def compare_imputation(
         oof_count = np.zeros(n_tr)
         for tr_idx, val_idx in rkf.split(X_train):
             reg = Ridge(alpha=1.0)
-            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            reg.fit(X_train[tr_idx], np.log(claims_train[tr_idx]))
             oof_sum[val_idx] += reg.predict(X_train[val_idx])
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
@@ -529,12 +528,15 @@ def _run_regressor(
     best_final_tiers = None
 
     reg_proto = Ridge(alpha=1.0)
-    # Accumulate OOF claim predictions across repeated folds
+    # Accumulate OOF log-claim predictions across repeated folds.
+    # Predicting log(claim_amount) aligns with the log-link Gamma-GLM used
+    # downstream and gives a more symmetric, better-conditioned regression target.
+    log_claims_train = np.log(claims_train)
     oof_sum = np.zeros(n_train)
     oof_count = np.zeros(n_train)
     for train_idx, val_idx in rkf.split(X_train_all):
         reg_fold = clone(reg_proto)
-        reg_fold.fit(X_train_all[train_idx], claims_train[train_idx])
+        reg_fold.fit(X_train_all[train_idx], log_claims_train[train_idx])
         oof_sum[val_idx] += reg_fold.predict(X_train_all[val_idx])
         oof_count[val_idx] += 1
     oof_preds = oof_sum / oof_count  # averaged over cv_repeats repeats
@@ -559,7 +561,7 @@ def _run_regressor(
 
         # Final model: retrain on all training policies
         reg_final = clone(reg_proto)
-        reg_final.fit(X_train_all, claims_train)
+        reg_final.fit(X_train_all, log_claims_train)
         all_preds = reg_final.predict(X)
         # Derive tier boundaries from training predictions only
         try:
@@ -653,13 +655,16 @@ def _run_semisupervised(
     X_aug_all = np.hstack([X, gmm_probs_all])
     X_aug_train = np.hstack([X_train_all, gmm_probs_train])
 
-    # RepeatedKFold: each policy receives cv_repeats OOF predictions averaged
+    # RepeatedKFold: each policy receives cv_repeats OOF predictions averaged.
+    # Predicting log(claim_amount) aligns with the log-link Gamma-GLM used
+    # downstream and gives a more symmetric, better-conditioned regression target.
+    log_claims_train = np.log(claims_train)
     rkf = RepeatedKFold(n_splits=cv_splits, n_repeats=cv_repeats, random_state=42)
     oof_sum = np.zeros(n_train)
     oof_count = np.zeros(n_train)
     for train_idx, val_idx in rkf.split(X_aug_train):
         reg = Ridge(alpha=1.0)
-        reg.fit(X_aug_train[train_idx], claims_train[train_idx])
+        reg.fit(X_aug_train[train_idx], log_claims_train[train_idx])
         oof_sum[val_idx] += reg.predict(X_aug_train[val_idx])
         oof_count[val_idx] += 1
     oof_preds = oof_sum / oof_count
@@ -678,7 +683,7 @@ def _run_semisupervised(
 
     # Final model retrained on all training policies
     reg_final = Ridge(alpha=1.0)
-    reg_final.fit(X_aug_train, claims_train)
+    reg_final.fit(X_aug_train, log_claims_train)
     all_preds = reg_final.predict(X_aug_all)
     try:
         _, bin_edges = pd.qcut(
@@ -886,7 +891,7 @@ def run_classification():
 
         elif best["model"] == "Ridge":
             reg_split = Ridge(alpha=1.0)
-            reg_split.fit(X_tr, c_tr)
+            reg_split.fit(X_tr, np.log(c_tr))
             tr_preds = reg_split.predict(X_tr)
             val_pred = reg_split.predict(X_val)
             try:
@@ -909,7 +914,7 @@ def run_classification():
             X_tr_aug = np.hstack([X_tr, gmm_v.predict_proba(X_tr)])
             X_val_aug = np.hstack([X_val, gmm_v.predict_proba(X_val)])
             reg_split = Ridge(alpha=1.0)
-            reg_split.fit(X_tr_aug, c_tr)
+            reg_split.fit(X_tr_aug, np.log(c_tr))
             tr_preds = reg_split.predict(X_tr_aug)
             val_pred = reg_split.predict(X_val_aug)
             try:
