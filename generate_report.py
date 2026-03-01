@@ -195,7 +195,7 @@ def fig_pipeline_overview():
     steps = [
         "1  Telematics Signals\n(speed, accel, RPM, …)",
         "2  Standardisation + PCA\n(30 components)",
-        "3  Clustering\n(KMeans / GMM, k ∈ {4, 5, 6})",
+        "3  Model Comparison\n(KMeans / GMM / Ridge / Ordinal, k ∈ {4, 5, 6})",
         "4  Best Configuration Selected",
         "5  Tier Assignments Written",
     ]
