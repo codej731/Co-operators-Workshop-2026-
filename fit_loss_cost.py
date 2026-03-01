@@ -69,7 +69,10 @@ def run_model():
     )
     print("\n--- Validation split results (90-10, stratified by driver_risk_tier) ---")
     print(f"  Validation set size : {len(glm_val)}")
-    print(f"  Gamma deviance      : {val_deviance:.4f}")
+    n_valid = int(valid.sum())
+    print(
+        f"  Gamma deviance      : {val_deviance:.4f}  ({val_deviance / n_valid:.4f} per obs, n={n_valid})"
+    )
     print(f"  MAE                 : {val_mae:.4f}")
     print("------------------------------------------------------------------------\n")
 

@@ -26,10 +26,13 @@ Pipeline steps
 --------------
 1. Load raw telematics data and loss-cost CSVs.
 2. Engineer per-policy features (quantile-encoded signal distributions).
-3. Standardise telematics features and apply PCA (30 components) to the
+3. Standardise telematics features and apply PCA (10 components) to the
    driver-behaviour signals only.  LC_train/LC_test covariates are kept in
    their original form and fed directly to the GLM without dimensionality
    reduction, since those features are individually interpretable.
+   10 components was chosen to limit the feature-to-observation ratio
+   (105 policies / 15 parameters ≈ 7 obs/param); previous versions used
+   30 components (≈ 3 obs/param), which under-constrained the ordinal model.
 4. Train a Ridge regressor on PCA features to predict log mean claim amount.
 5. Quantile-bin training predictions into k risk tiers; apply the same bin
    edges to all policies (train + test) to assign driver_risk_tier.
@@ -88,7 +91,10 @@ CHOSEN_K: int = 6
 DATA_DIR = "data"
 
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
-_PCA_N_COMPONENTS = 30
+# Reduced from 30 to 10 to address the large feature-to-observation ratio.
+# 10 components + 5 ordinal thresholds = 15 parameters for 105 observations
+# gives ~7 obs/param, vs. ~3 obs/param with the previous 30-component setting.
+_PCA_N_COMPONENTS = 10
 
 _BASE_FORMULA = (
     "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
@@ -368,7 +374,10 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     )
     print("\n--- Validation split results (90-10, stratified by driver_risk_tier) ---")
     print(f"  Validation set size : {len(glm_val)}")
-    print(f"  Gamma deviance      : {val_deviance:.4f}")
+    n_valid = int(valid.sum())
+    print(
+        f"  Gamma deviance      : {val_deviance:.4f}  ({val_deviance / n_valid:.4f} per obs, n={n_valid})"
+    )
     print(f"  MAE                 : {val_mae:.4f}")
     print("------------------------------------------------------------------------\n")
 

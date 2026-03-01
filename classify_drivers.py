@@ -139,10 +139,12 @@ DATA_DIR = "data"
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 
 # Number of PCA components retained after standardisation.
-# A fixed count gives a predictable, constant-dimensionality clustering space
-# while still letting PCA learn which combinations of quantile features actually
-# separate policies.
-_PCA_N_COMPONENTS = 30
+# With only 105 training policies, keeping too many components inflates the
+# feature-to-observation ratio and makes the downstream ordinal model
+# ill-conditioned.  10 components gives ~7 observations per model parameter
+# (10 PCA coefficients + 5 thresholds = 15 params; 105/15 ≈ 7), a substantial
+# improvement over the previous 30-component setting (35 params; 105/35 ≈ 3).
+_PCA_N_COMPONENTS = 10
 
 # Regularisation added to GMM covariance diagonal for numerical stability
 GMM_REG_COVAR = 1e-5

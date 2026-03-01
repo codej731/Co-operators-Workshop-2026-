@@ -77,7 +77,11 @@ TIER_COLORS = {str(t): sns.color_palette("pastel")[t - 1] for t in range(1, 7)}
 # ---------------------------------------------------------------------------
 
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
-_PCA_N_COMPONENTS = 30
+# Reduced from 30 to 10 to address the large feature-to-observation ratio.
+# With 105 training policies, 10 components + 5 ordinal thresholds = 15
+# parameters gives ~7 observations per parameter – a much healthier ratio
+# than the previous 35 parameters (30 components + 5 thresholds; ~3 obs/param).
+_PCA_N_COMPONENTS = 10
 _GMM_REG_COVAR = 1e-5
 
 _BASE_FORMULA = (
@@ -270,6 +274,7 @@ def fig_pipeline_overview():
 def fig_pca_explained_variance(pca):
     cumvar = np.cumsum(pca.explained_variance_ratio_)
     n_full = len(cumvar)
+    cumvar_at_k = cumvar[_PCA_N_COMPONENTS - 1] * 100
 
     fig, ax = plt.subplots(figsize=FIGSIZE)
     ax.plot(
@@ -282,14 +287,18 @@ def fig_pca_explained_variance(pca):
     )
     ax.axhline(95, color="#aaaaaa", linestyle="--", linewidth=1, label="95% threshold")
     ax.axhline(
-        98.6, color="#888888", linestyle=":", linewidth=1, label="98.6% (30 components)"
+        cumvar_at_k,
+        color="#888888",
+        linestyle=":",
+        linewidth=1,
+        label=f"{cumvar_at_k:.1f}% ({_PCA_N_COMPONENTS} components)",
     )
     ax.axvline(
-        30,
+        _PCA_N_COMPONENTS,
         color=sns.color_palette("pastel")[1],
         linestyle="--",
         linewidth=1.5,
-        label="Chosen: 30 components",
+        label=f"Chosen: {_PCA_N_COMPONENTS} components",
     )
     ax.fill_between(
         range(1, n_full + 1),
@@ -794,7 +803,7 @@ def fig_deviance_improvement(baseline_dev, final_dev):
         )
 
     ax.annotate(
-        f"−{improvement:.1f}% deviance",
+        f"{improvement:.1f}% reduction\nin deviance",
         xy=(1, final_dev + 0.3),
         xytext=(0.55, (baseline_dev + final_dev) / 2 + 0.3),
         arrowprops=dict(arrowstyle="->", color="#226622", lw=1.5),
@@ -803,13 +812,29 @@ def fig_deviance_improvement(baseline_dev, final_dev):
         fontweight="bold",
     )
 
-    ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
+    ax.set_ylabel(
+        "Total Gamma Deviance  D = 2·Σ[log(ŷ/y) + (y−ŷ)/ŷ]  (lower = better)",
+        fontsize=9,
+    )
     ax.set_title(
         "Model Performance Improvement\nfrom Adding Driver Risk Tier", fontsize=12
     )
     ax.set_ylim(bottom=min(deviances) - 1.5)
 
-    fig.tight_layout()
+    # Footnote explaining the deviance scale
+    fig.text(
+        0.5,
+        0.01,
+        "Gamma deviance measures lack of fit relative to a saturated model.  "
+        "Lower = better.  A reduction indicates the telematics tier adds\n"
+        "predictive information beyond traditional rating factors.",
+        ha="center",
+        fontsize=7.5,
+        color="#555555",
+        style="italic",
+    )
+
+    fig.tight_layout(rect=[0, 0.07, 1, 1])
     path = os.path.join(REPORT_DIR, "08_deviance_improvement.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
