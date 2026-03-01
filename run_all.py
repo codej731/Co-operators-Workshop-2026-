@@ -32,7 +32,6 @@ def _banner(step: int, total: int, title: str) -> None:
 
 def main():
     np.random.seed(0)
-    np.random.default_rng(0)
     random.seed(0)
 
     _banner(1, 3, "Driver classification")
