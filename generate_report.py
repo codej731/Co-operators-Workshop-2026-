@@ -81,7 +81,7 @@ _PCA_N_COMPONENTS = 30
 _GMM_REG_COVAR = 1e-5
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -107,6 +107,7 @@ def _fit_glm(df: pd.DataFrame, formula: str, extra_cats=None):
         formula=formula,
         data=df,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(df["pol_duration"]),
     ).fit(disp=False)
 
 
@@ -347,17 +348,25 @@ def fig_model_selection(features_df, X_pca, lc_train):
 
     # ------------------------------------------------------------------
     # GBClassifier (StratifiedKFold 5-fold)
+    # Tier labels are re-derived per fold from training-fold claims only
+    # to prevent the response from leaking into the label construction.
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
-        target_tiers = (
+        global_tiers = (
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
             .astype(int) + 1
         )
         oof_tiers = np.zeros(n_tr, dtype=int)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-        for train_idx, val_idx in skf.split(X_train, target_tiers):
+        for train_idx, val_idx in skf.split(X_train, global_tiers):
+            fold_tier_labels = (
+                pd.qcut(
+                    claims_train[train_idx], q=n_tiers,
+                    labels=False, duplicates="drop",
+                ).astype(int) + 1
+            )
             clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
-            clf_cv.fit(X_train[train_idx], target_tiers[train_idx])
+            clf_cv.fit(X_train[train_idx], fold_tier_labels)
             oof_tiers[val_idx] = clf_cv.predict(X_train[val_idx])
         policy_tier = dict(zip(policy_ids_train, oof_tiers))
         df = lc_train.copy()
@@ -430,18 +439,25 @@ def fig_model_selection(features_df, X_pca, lc_train):
 
     # ------------------------------------------------------------------
     # OrdinalClassifier: statsmodels OrderedModel logit (StratifiedKFold 5-fold)
+    # Tier labels are re-derived per fold from training-fold claims only.
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
-        target_tiers = (
+        global_tiers_ord = (
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
             .astype(int) + 1
         )
         categories = list(range(1, n_tiers + 1))
         oof_tiers = np.zeros(n_tr, dtype=int)
         skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-        for train_idx, val_idx in skf_ord.split(X_train, target_tiers):
+        for train_idx, val_idx in skf_ord.split(X_train, global_tiers_ord):
+            fold_tier_labels = (
+                pd.qcut(
+                    claims_train[train_idx], q=n_tiers,
+                    labels=False, duplicates="drop",
+                ).astype(int) + 1
+            )
             y_tr = pd.Series(
-                pd.Categorical(target_tiers[train_idx], categories=categories, ordered=True)
+                pd.Categorical(fold_tier_labels, categories=categories, ordered=True)
             )
             ord_cv = OrderedModel(y_tr, X_train[train_idx], distr="logit")
             try:
@@ -449,7 +465,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
                 proba_cv = ord_res_cv.predict(X_train[val_idx])
                 oof_tiers[val_idx] = proba_cv.argmax(axis=1) + 1
             except Exception:
-                oof_tiers[val_idx] = target_tiers[val_idx]
+                oof_tiers[val_idx] = global_tiers_ord[val_idx]
         policy_tier = dict(zip(policy_ids_train, oof_tiers))
         df = lc_train.copy()
         df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
@@ -1198,30 +1214,36 @@ def fig_imputation_comparison(telem, lc_train):
         num_cols = [c for c in feat_df.columns if c != "PolicyID"]
 
         if strategy == "knn":
+            # Fit KNNImputer on training policies only (no test-set leakage)
             imputer = KNNImputer(n_neighbors=5)
-            feat_df[num_cols] = imputer.fit_transform(feat_df[num_cols])
+            train_mask_imp = feat_df["PolicyID"].isin(lc_train["PolicyID"].unique())
+            imputer.fit(feat_df.loc[train_mask_imp, num_cols])
+            feat_df[num_cols] = imputer.transform(feat_df[num_cols])
         else:
             feat_df[num_cols] = feat_df[num_cols].fillna(feat_df[num_cols].median())
 
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(feat_df[num_cols])
-        pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-        X_pca = pca.fit_transform(X_scaled)
-
         claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
         train_mask = feat_df["PolicyID"].isin(claim_by_policy.index)
-        X_train = X_pca[train_mask]
+        raw_train_features = feat_df.loc[train_mask, num_cols].values
         policy_ids_train = feat_df.loc[train_mask, "PolicyID"].values
         claims_train = claim_by_policy.loc[policy_ids_train].values
         n_tr = len(policy_ids_train)
 
+        # Re-fit StandardScaler and PCA inside every CV fold so that
+        # validation-fold statistics never contaminate the preprocessing step.
         rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
         oof_sum = np.zeros(n_tr)
         oof_count = np.zeros(n_tr)
-        for tr_idx, val_idx in rkf.split(X_train):
+        for tr_idx, val_idx in rkf.split(raw_train_features):
+            scaler_fold = StandardScaler()
+            X_fold_tr = scaler_fold.fit_transform(raw_train_features[tr_idx])
+            X_fold_val = scaler_fold.transform(raw_train_features[val_idx])
+            pca_fold = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+            X_fold_tr = pca_fold.fit_transform(X_fold_tr)
+            X_fold_val = pca_fold.transform(X_fold_val)
             reg = Ridge(alpha=1.0)
-            reg.fit(X_train[tr_idx], np.log(claims_train[tr_idx]))
-            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            reg.fit(X_fold_tr, np.log(claims_train[tr_idx]))
+            oof_sum[val_idx] += reg.predict(X_fold_val)
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
 
@@ -1433,7 +1455,7 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
             tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42)
         try:
             res = _fit_glm(tr_df, formula, extra_cats)
-            preds = res.predict(te_df)
+            preds = res.predict(te_df, offset=np.log(te_df["pol_duration"]))
             actuals = te_df["claim_amount"].values
             mae = np.mean(np.abs(actuals - preds))
             valid = (actuals > 0) & (preds > 0)
@@ -1478,14 +1500,17 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     method_names.append("KMeans\nk=5")
     method_devs.append(d); method_maes.append(m)
 
-    # GBClassifier k=4 (StratifiedKFold OOF)
+    # GBClassifier k=4 (StratifiedKFold OOF) – fold-level tier labels
     n_tiers = 4
-    target_tiers = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    global_tiers_gb = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
     oof_tiers = np.zeros(n_tr, dtype=int)
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    for tri, vli in skf.split(X_tr, target_tiers):
+    for tri, vli in skf.split(X_tr, global_tiers_gb):
+        fold_tier_labels = (
+            pd.qcut(claims_train[tri], q=n_tiers, labels=False, duplicates="drop").astype(int) + 1
+        )
         clf = GradientBoostingClassifier(n_estimators=100, random_state=42)
-        clf.fit(X_tr[tri], target_tiers[tri])
+        clf.fit(X_tr[tri], fold_tier_labels)
         oof_tiers[vli] = clf.predict(X_tr[vli])
     df = lc_train.copy()
     df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
@@ -1513,20 +1538,24 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     method_devs.append(d); method_maes.append(m)
 
     # OrdinalClassifier k=6 (statsmodels OrderedModel, StratifiedKFold OOF)
+    # Tier labels are re-derived per fold from training-fold claims only.
     n_tiers = 6
     categories = list(range(1, n_tiers + 1))
-    target_tiers = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    global_tiers_ord = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
     oof_tiers = np.zeros(n_tr, dtype=int)
     skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    for tri, vli in skf_ord.split(X_tr, target_tiers):
-        y_tr = pd.Series(pd.Categorical(target_tiers[tri], categories=categories, ordered=True))
+    for tri, vli in skf_ord.split(X_tr, global_tiers_ord):
+        fold_tier_labels = (
+            pd.qcut(claims_train[tri], q=n_tiers, labels=False, duplicates="drop").astype(int) + 1
+        )
+        y_tr = pd.Series(pd.Categorical(fold_tier_labels, categories=categories, ordered=True))
         ord_cv = OrderedModel(y_tr, X_tr[tri], distr="logit")
         try:
             ord_res = ord_cv.fit(method="bfgs", disp=False, maxiter=200)
             proba = ord_res.predict(X_tr[vli])
             oof_tiers[vli] = proba.argmax(axis=1) + 1
         except Exception:
-            oof_tiers[vli] = target_tiers[vli]
+            oof_tiers[vli] = global_tiers_ord[vli]
     df = lc_train.copy()
     df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
     d, m = _held_out(df)
