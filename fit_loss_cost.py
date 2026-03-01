@@ -22,7 +22,7 @@ def run_model():
     for col in categorical_cols:
         Loss_Cost_data[col] = Loss_Cost_data[col].astype("category")
 
-    formula = """claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + 
+    formula = """claim_amount ~ pol_no_claims_discount + pol_pay_freq + 
                  pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
                  vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
@@ -51,10 +51,11 @@ def run_model():
         formula=formula,
         data=glm_train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(glm_train["pol_duration"]),
     )
     val_result = val_model.fit()
 
-    val_preds = val_result.predict(glm_val)
+    val_preds = val_result.predict(glm_val, offset=np.log(glm_val["pol_duration"]))
     val_actuals = glm_val["claim_amount"].values
     val_mae = np.mean(np.abs(val_actuals - val_preds))
     # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
@@ -78,6 +79,7 @@ def run_model():
         formula=formula,
         data=Loss_Cost_data,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(Loss_Cost_data["pol_duration"]),
     )
 
     result = model.fit()
@@ -108,7 +110,9 @@ def run_model():
         if col in LC_test_data.columns:
             LC_test_data[col] = LC_test_data[col].astype("category")
 
-    LC_test_data["predicted_claim_amount"] = result.predict(LC_test_data)
+    LC_test_data["predicted_claim_amount"] = result.predict(
+        LC_test_data, offset=np.log(LC_test_data["pol_duration"])
+    )
     LC_test_data[["PolicyID", "predicted_claim_amount"]].rename(
         columns={"predicted_claim_amount": "claim_amount"}
     ).to_csv("data/LC_test_predictions.csv", index=False)
