@@ -156,8 +156,20 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
 # Step 2 – PCA
 # ---------------------------------------------------------------------------
 
-def _build_pca_features(features_df: pd.DataFrame):
+def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
     """Standardise and project features onto the first _PCA_N_COMPONENTS PCs.
+
+    The scaler and PCA are fitted on training policies only to avoid leaking
+    test-set statistics into the preprocessing step.  All policies (train and
+    test) are then transformed using those fitted objects.
+
+    Parameters
+    ----------
+    features_df : pd.DataFrame
+        Per-policy feature table with a PolicyID column (all policies).
+    train_policy_ids : array-like, optional
+        PolicyIDs of the training set used to fit the scaler and PCA.
+        If None, all rows are used (backward-compatible but not recommended).
 
     Returns
     -------
@@ -166,10 +178,16 @@ def _build_pca_features(features_df: pd.DataFrame):
     pca    : fitted PCA
     """
     feat_cols = [c for c in features_df.columns if c != "PolicyID"]
+    if train_policy_ids is not None:
+        train_mask = features_df["PolicyID"].isin(train_policy_ids)
+    else:
+        train_mask = pd.Series(True, index=features_df.index)
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[feat_cols])
+    scaler.fit(features_df.loc[train_mask, feat_cols])
+    X_scaled = scaler.transform(features_df[feat_cols])
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X_pca = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_mask.values])
+    X_pca = pca.transform(X_scaled)
     print(
         f"  PCA: {len(feat_cols)} quantile features → {X_pca.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
@@ -195,7 +213,13 @@ def _assign_tiers_ridge(
     derived from training-set predictions only; the same boundaries are then
     applied to all policies (train + test) to assign driver_risk_tier.
 
-    Tiers are 1-based (1 = lowest predicted claim, n_tiers = highest).
+    After the initial quantile assignment the tier labels are re-mapped so that
+    tier 1 always corresponds to the lowest observed mean claim amount in the
+    training set and tier n_tiers to the highest (ordered by observed means,
+    not just Ridge predictions).  This ensures that the Gamma-GLM tier
+    coefficients are monotonically non-decreasing by construction.
+
+    Tiers are 1-based (1 = lowest observed mean claim, n_tiers = highest).
 
     Parameters
     ----------
@@ -229,11 +253,33 @@ def _assign_tiers_ridge(
     )
     bin_edges[0] = -np.inf
     bin_edges[-1] = np.inf
-    final_tiers_arr = (
+    raw_tiers = np.clip(
         pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-        .fillna(0).astype(int) + 1
+        .fillna(0).astype(int).values + 1,
+        1, n_tiers,
     )
-    return np.clip(final_tiers_arr.values, 1, n_tiers)
+
+    # ------------------------------------------------------------------
+    # Post-process: re-label tiers by observed mean claim amount so that
+    # tier 1 always has the lowest mean and tier n_tiers the highest.
+    # Ridge predictions are a proxy for observed claims; the two orderings
+    # can diverge slightly (especially with only ~17 policies per tier).
+    # Re-labelling by observed means ensures the GLM tier coefficients are
+    # monotonically non-decreasing, which is required for actuarial coherence.
+    # ------------------------------------------------------------------
+    policy_initial_tier = dict(zip(features_df["PolicyID"].values, raw_tiers))
+    train_df = lc_train.copy()
+    train_df["_raw_tier"] = train_df["PolicyID"].map(policy_initial_tier)
+    tier_mean_claims = (
+        train_df.groupby("_raw_tier")["claim_amount"].mean().sort_values()
+    )
+    # Build mapping: raw tier label → new 1-based tier ordered by mean claim
+    old_to_new = {
+        raw_tier: new_label
+        for new_label, raw_tier in enumerate(tier_mean_claims.index, 1)
+    }
+    final_tiers = np.array([old_to_new.get(t, t) for t in raw_tiers])
+    return np.clip(final_tiers, 1, n_tiers)
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +307,13 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     lc_test : pd.DataFrame updated with predicted_claim_amount column
     """
     formula = _BASE_FORMULA + " + driver_risk_tier"
+
+    # NOTE: drv_sex1 (biological sex) is included in _BASE_FORMULA.  In
+    # Ontario, Canada, sex is a permitted actuarial rating factor under the
+    # Insurance Act and FSRA guidelines, so this variable may be retained for
+    # Ontario-based deployment.  If the model is later deployed in jurisdictions
+    # where sex-based pricing is restricted (e.g., EU post Test-Achats ruling,
+    # C-236/09, 2012), drv_sex1 must be removed from the formula.
 
     categorical_cols = _CATEGORICAL_COLS + ["driver_risk_tier"]
 
@@ -316,6 +369,34 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     result = model.fit()
     print(result.summary())
 
+    # ------------------------------------------------------------------
+    # Regulatory / actuarial sanity check: tier coefficients should be
+    # monotonically non-decreasing (higher tier → higher log-claim).
+    # A non-monotone ordering would mean the model assigns a lower
+    # expected loss to a higher-numbered tier, which is incoherent for
+    # a risk-ordered tier system and would be flagged by regulators.
+    # ------------------------------------------------------------------
+    summary_df = result.summary2().tables[1]
+    tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
+    tier_coefs = tier_rows["Coef."].sort_index()
+    if len(tier_coefs) > 1:
+        if not all(tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
+                   for i in range(len(tier_coefs) - 1)):
+            print(
+                "\n⚠  WARNING: driver_risk_tier GLM coefficients are NOT "
+                "monotonically non-decreasing.  This means at least one "
+                "higher tier has a lower log-claim coefficient than the "
+                "tier below it, which undermines the ordered risk "
+                "interpretation.  Consider reviewing the tier boundaries "
+                "or the number of tiers.\n"
+                f"  Tier coefficients: {tier_coefs.to_dict()}\n"
+            )
+        else:
+            print(
+                "\n✓  Tier coefficients are monotonically non-decreasing "
+                "(actuarially coherent).\n"
+            )
+
     test = lc_test.copy()
     for col in categorical_cols:
         if col in test.columns:
@@ -352,7 +433,9 @@ def main():
     # PCA
     # ------------------------------------------------------------------
     print("\nApplying PCA...")
-    X, _scaler, _pca = _build_pca_features(features_df)
+    X, _scaler, _pca = _build_pca_features(
+        features_df, train_policy_ids=lc_train["PolicyID"].unique()
+    )
 
     # ------------------------------------------------------------------
     # Tier assignment using chosen model

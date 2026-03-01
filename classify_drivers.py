@@ -467,7 +467,12 @@ def _run_supervised(
     # ------------------------------------------------------------------
     clf_final = GradientBoostingClassifier(n_estimators=100, random_state=42)
     clf_final.fit(X_train_all, tier_labels)
-    final_tiers = clf_final.predict(X)  # all policies (train + test)
+    raw_tiers = clf_final.predict(X)  # all policies (train + test)
+
+    # Re-order tier labels so that tier 1 has the lowest observed mean claim
+    # amount in the training set and tier n_tiers the highest.
+    tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+    final_tiers = np.array([tier_map.get(t, t) for t in raw_tiers])
 
     return final_tiers, cv_deviance
 
@@ -563,11 +568,17 @@ def _run_regressor(
             )
             bin_edges[0] = -np.inf
             bin_edges[-1] = np.inf
-            final_tiers_arr = (
+            raw_tiers = np.clip(
                 pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-                .fillna(0).astype(int) + 1
+                .fillna(0).astype(int).values + 1,
+                1, n_tiers,
             )
-            best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+            # Re-order tier labels so that tier 1 has the lowest observed mean
+            # claim amount in the training set and tier n_tiers the highest.
+            old_to_new = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+            best_final_tiers = np.clip(
+                np.array([old_to_new.get(t, t) for t in raw_tiers]), 1, n_tiers
+            )
         except ValueError:
             pass
 
@@ -679,7 +690,11 @@ def _run_semisupervised(
             pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
             .fillna(0).astype(int) + 1
         )
-        final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+        raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+        # Re-order tier labels so that tier 1 has the lowest observed mean
+        # claim amount in the training set and tier n_tiers the highest.
+        tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
+        final_tiers = np.array([tier_map.get(t, t) for t in raw_tiers])
     except ValueError:
         final_tiers = np.ones(len(features_df), dtype=int)
 
@@ -709,16 +724,21 @@ def run_classification():
     features_df = engineer_features(telem, impute=winner_impute)
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
 
-    # Standardise the quantile-distribution feature matrix
+    # Standardise the quantile-distribution feature matrix.
+    # Fit scaler and PCA on training policies only to avoid leaking test-set
+    # statistics into preprocessing (a common ML critique).
+    train_feat_mask = features_df["PolicyID"].isin(lc_train["PolicyID"].unique())
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[feature_cols])
+    scaler.fit(features_df.loc[train_feat_mask, feature_cols])
+    X_scaled = scaler.transform(features_df[feature_cols])
 
     # Learn a compact representation via PCA.
     # _PCA_N_COMPONENTS principal components are retained; PCA discovers which
     # linear combinations of the full quantile-distribution features separate
     # policies most, without any hand-picked statistics.
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_feat_mask.values])
+    X = pca.transform(X_scaled)
     print(
         f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"

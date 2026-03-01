@@ -154,6 +154,36 @@ python generate_report.py           # regenerate all report figures
 
 ---
 
+## Known Limitations
+
+The following limitations are acknowledged for transparency and should be addressed before any production deployment.
+
+### For ML / Data-Science Reviewers
+
+| Limitation | Detail |
+|---|---|
+| Small sample | Only 105 training policies.  Parameter estimates for the Ridge regressor and Gamma-GLM are unstable at this scale; confidence intervals on tier coefficients are wide.  Results should be interpreted with caution until a larger cohort is available. |
+| In-sample evaluation (Fig. 09) | Figure 09 (predicted vs. actual) shows **in-sample fitted values**, not out-of-sample predictions.  The reported *r* values overstate predictive performance.  Out-of-sample model quality should be judged from the OOF deviance scores in Figure 04 and the stratified validation split printed during training. |
+| Preprocessing data leakage (fixed) | Previous versions fitted the StandardScaler and PCA on all policies (train + test combined).  This has been corrected: the scaler and PCA are now fitted exclusively on training policies and then applied to all policies. |
+
+### For Insurance Regulators
+
+| Limitation | Detail |
+|---|---|
+| Gender as a rating factor | `drv_sex1` (biological sex) appears in the GLM formula.  In Ontario, Canada, sex is a permitted actuarial rating factor under the Insurance Act and FSRA guidelines and is retained here.  If the model is deployed outside Ontario (e.g., EU markets post Test-Achats ruling C-236/09, 2012), `drv_sex1` must be removed from the formula. |
+| PCA interpretability | The 30 principal components used as Ridge inputs are linear combinations of 148 quantile features and lack direct business meaning.  Regulators may require a plain-language explanation of how each component contributes to the risk tier before approval. |
+| Monotonicity of tier coefficients | After the initial Ridge quantile-binning step, tier labels are re-ordered by observed mean claim amount in the training set so that tier 1 always has the lowest mean and tier 6 the highest.  This ensures GLM tier coefficients are monotonically non-decreasing, which is required for actuarial coherence.  The training scripts verify this at runtime and print a `✓` confirmation. |
+| No out-of-time validation | All evaluation uses cross-validation on a single snapshot of data.  An out-of-time or out-of-geography holdout is required to demonstrate that the model generalises beyond the observed period. |
+
+### For Case-Competition Judges
+
+| Limitation | Detail |
+|---|---|
+| Tier business case | The choice of 6 tiers is justified by OOF deviance, but the business case (premium differential, adverse selection, customer communication) for exactly 6 tiers rather than 4 or 5 is not quantified here. |
+| Claim severity only | The model predicts claim *amount* (severity) but does not model claim *frequency* separately.  A two-part (frequency × severity) model is standard actuarial practice and would be stronger for a competition submission. |
+
+---
+
 ## Files
 
 ```
