@@ -155,8 +155,10 @@ def build_pca_space(telem, lc_train):
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
         signals = {
             "speed":       grp["gps_speed_kph"],
-            "accel_mag":   accel_mag,
+            "x_accel":     x,
+            "y_accel":     y,
             "z_accel":     z,
+            "accel_mag":   accel_mag,
             "rpm":         grp["rpm"],
             "engine_load": grp["engine_load"],
             "throttle":    grp["throttle_pos"],
@@ -168,7 +170,6 @@ def build_pca_space(telem, lc_train):
                 row[f"{sig_name}_q{int(round(level * 100)):03d}"] = q
         row["n_trips"] = grp["tripID"].nunique()
         records.append(row)
-
     features_df = pd.DataFrame(records)
     num_cols = [c for c in features_df.columns if c != "PolicyID"]
     features_df[num_cols] = features_df[num_cols].fillna(features_df[num_cols].median())
@@ -375,7 +376,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         oof_count = np.zeros(n_tr)
         for train_idx, val_idx in rkf.split(X_train):
             reg_fold = Ridge(alpha=1.0)
-            reg_fold.fit(X_train[train_idx], claims_train[train_idx])
+            reg_fold.fit(X_train[train_idx], np.log(claims_train[train_idx]))
             oof_sum[val_idx] += reg_fold.predict(X_train[val_idx])
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
@@ -407,7 +408,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         oof_count = np.zeros(n_tr)
         for train_idx, val_idx in rkf.split(X_aug):
             reg = Ridge(alpha=1.0)
-            reg.fit(X_aug[train_idx], claims_train[train_idx])
+            reg.fit(X_aug[train_idx], np.log(claims_train[train_idx]))
             oof_sum[val_idx] += reg.predict(X_aug[val_idx])
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
@@ -1005,8 +1006,10 @@ def fig_quantile_level_selection(telem, lc_train):
             accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
                 "speed":       grp["gps_speed_kph"],
-                "accel_mag":   accel_mag,
+                "x_accel":     x,
+                "y_accel":     y,
                 "z_accel":     z,
+                "accel_mag":   accel_mag,
                 "rpm":         grp["rpm"],
                 "engine_load": grp["engine_load"],
                 "throttle":    grp["throttle_pos"],
@@ -1018,7 +1021,6 @@ def fig_quantile_level_selection(telem, lc_train):
                     row[f"{sig_name}_q{int(round(lvl * 100)):03d}"] = q
             row["n_trips"] = grp["tripID"].nunique()
             records.append(row)
-
         feat_df = pd.DataFrame(records)
         num_cols = [c for c in feat_df.columns if c != "PolicyID"]
         feat_df[num_cols] = feat_df[num_cols].fillna(feat_df[num_cols].median())
@@ -1041,7 +1043,7 @@ def fig_quantile_level_selection(telem, lc_train):
         oof_count = np.zeros(n_tr)
         for tr_idx, val_idx in rkf.split(X_train):
             reg = Ridge(alpha=1.0)
-            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            reg.fit(X_train[tr_idx], np.log(claims_train[tr_idx]))
             oof_sum[val_idx] += reg.predict(X_train[val_idx])
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
@@ -1140,8 +1142,10 @@ def fig_imputation_comparison(telem, lc_train):
             accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
                 "speed":       grp["gps_speed_kph"],
-                "accel_mag":   accel_mag,
+                "x_accel":     x,
+                "y_accel":     y,
                 "z_accel":     z,
+                "accel_mag":   accel_mag,
                 "rpm":         grp["rpm"],
                 "engine_load": grp["engine_load"],
                 "throttle":    grp["throttle_pos"],
@@ -1180,7 +1184,7 @@ def fig_imputation_comparison(telem, lc_train):
         oof_count = np.zeros(n_tr)
         for tr_idx, val_idx in rkf.split(X_train):
             reg = Ridge(alpha=1.0)
-            reg.fit(X_train[tr_idx], claims_train[tr_idx])
+            reg.fit(X_train[tr_idx], np.log(claims_train[tr_idx]))
             oof_sum[val_idx] += reg.predict(X_train[val_idx])
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
@@ -1277,7 +1281,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 
     n_tiers = 6
     reg = Ridge(alpha=1.0)
-    reg.fit(X_train, claims_train)
+    reg.fit(X_train, np.log(claims_train))
     train_preds = reg.predict(X_train)
 
     _, bin_edges = pd.qcut(train_preds, q=n_tiers, retbins=True, duplicates="drop")
