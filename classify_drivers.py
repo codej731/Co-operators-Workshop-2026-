@@ -40,17 +40,15 @@ Three supervised / semi-supervised families are compared:
    predictions, giving an unbiased score without in-sample inflation.
 3. The final classifier is retrained on all 105 training policies.
 
-**Ordinal regressors (Ridge / ElasticNet / GradientBoostingRegressor)**
+**Ridge regressor**
 1. Mean claim amount is used as a *continuous* regression target so the
    model's output is inherently ordered.
 2. Model selection uses `RepeatedKFold` (5 splits × 3 repeats), which yields
    15 validation splits.  Each policy's OOF claim-amount predictions are
    *averaged* across the repeats to reduce variance before being quantile-
-   binned into k ∈ {4, 5, 6} tiers.  Ridge, ElasticNet, and
-   GradientBoostingRegressor are evaluated; the one with lower CV deviance
-   is chosen.
-3. The final model is retrained on all training policies; tier boundaries are
-   derived from the training-set predictions and applied to all policies.
+   binned into k ∈ {4, 5, 6} tiers.
+3. The final Ridge model is retrained on all training policies; tier boundaries
+   are derived from the training-set predictions and applied to all policies.
 
 **Semi-supervised (GMM soft probabilities → Ridge)**
 1. A GMM fitted on the *training* policies provides per-policy soft cluster
@@ -80,8 +78,8 @@ import statsmodels.formula.api as smf
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
-from sklearn.linear_model import ElasticNet, Ridge
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.linear_model import Ridge
 from sklearn.mixture import GaussianMixture
 from sklearn.impute import KNNImputer
 from sklearn.model_selection import (
@@ -475,7 +473,7 @@ def _run_supervised(
 
 
 # ---------------------------------------------------------------------------
-# Ordinal regression via non-tree learners (Ridge / ElasticNet)
+# Ordinal regression via Ridge
 # ---------------------------------------------------------------------------
 
 def _run_regressor(
@@ -486,19 +484,17 @@ def _run_regressor(
     cv_splits: int = 5,
     cv_repeats: int = 3,
 ) -> tuple[np.ndarray, float]:
-    """Assign risk tiers via ordinal regression (Ridge, ElasticNet, or GBRegressor).
+    """Assign risk tiers via Ridge regression on PCA features.
 
     Regression targets are the continuous per-policy mean claim amounts, so
     the model output is inherently ordered – no separate ordering step is
     needed.  OOF predictions are averaged across repeats before being
     quantile-binned into ``n_tiers`` balanced risk tiers.
 
-    **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
+    Uses :class:`~sklearn.model_selection.RepeatedKFold`
     (``cv_splits`` folds × ``cv_repeats`` repeats), giving each training
     policy ``cv_repeats`` independent validation predictions whose average is
-    more stable than a single fold.  Ridge, ElasticNet, and
-    GradientBoostingRegressor are evaluated; the one with lower CV GLM
-    deviance is selected.
+    more stable than a single fold.
 
     Parameters
     ----------
@@ -511,10 +507,9 @@ def _run_regressor(
     -------
     final_tiers : np.ndarray
         Tier (1-based) for every policy in ``features_df`` from the final
-        model trained on all training policies.
+        Ridge model trained on all training policies.
     cv_deviance : float
-        Lowest GLM deviance on averaged OOF tier predictions across the two
-        regressor variants.
+        GLM deviance on averaged OOF tier predictions.
     """
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
@@ -528,58 +523,53 @@ def _run_regressor(
     best_cv_dev = float("inf")
     best_final_tiers = None
 
-    for reg_proto in [
-        Ridge(alpha=1.0),
-        ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=10_000, random_state=42),
-        GradientBoostingRegressor(n_estimators=100, random_state=42),
-    ]:
-        # Accumulate OOF claim predictions across repeated folds
-        oof_sum = np.zeros(n_train)
-        oof_count = np.zeros(n_train)
-        for train_idx, val_idx in rkf.split(X_train_all):
-            reg_fold = clone(reg_proto)
-            reg_fold.fit(X_train_all[train_idx], claims_train[train_idx])
-            oof_sum[val_idx] += reg_fold.predict(X_train_all[val_idx])
-            oof_count[val_idx] += 1
-        oof_preds = oof_sum / oof_count  # averaged over cv_repeats repeats
+    reg_proto = Ridge(alpha=1.0)
+    # Accumulate OOF claim predictions across repeated folds
+    oof_sum = np.zeros(n_train)
+    oof_count = np.zeros(n_train)
+    for train_idx, val_idx in rkf.split(X_train_all):
+        reg_fold = clone(reg_proto)
+        reg_fold.fit(X_train_all[train_idx], claims_train[train_idx])
+        oof_sum[val_idx] += reg_fold.predict(X_train_all[val_idx])
+        oof_count[val_idx] += 1
+    oof_preds = oof_sum / oof_count  # averaged over cv_repeats repeats
 
-        # Quantile-bin averaged OOF predictions into ordered tiers
-        try:
-            oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                .astype(int) + 1
-            )
-        except ValueError:
-            continue  # not enough distinct values to form n_tiers bins
+    # Quantile-bin averaged OOF predictions into ordered tiers
+    try:
+        oof_tiers = (
+            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
+            .astype(int) + 1
+        )
+    except ValueError:
+        oof_tiers = None
 
+    if oof_tiers is not None:
         policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
         try:
-            cv_dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+            best_cv_dev = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
         except Exception:
-            cv_dev = float("inf")
+            best_cv_dev = float("inf")
 
-        if cv_dev < best_cv_dev:
-            best_cv_dev = cv_dev
-            # Final model: retrain on all training policies
-            reg_final = clone(reg_proto)
-            reg_final.fit(X_train_all, claims_train)
-            all_preds = reg_final.predict(X)
-            # Derive tier boundaries from training predictions only
-            try:
-                _, bin_edges = pd.qcut(
-                    all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
-                )
-                bin_edges[0] = -np.inf
-                bin_edges[-1] = np.inf
-                final_tiers_arr = (
-                    pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-                    .fillna(0).astype(int) + 1
-                )
-                best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
-            except ValueError:
-                pass
+        # Final model: retrain on all training policies
+        reg_final = clone(reg_proto)
+        reg_final.fit(X_train_all, claims_train)
+        all_preds = reg_final.predict(X)
+        # Derive tier boundaries from training predictions only
+        try:
+            _, bin_edges = pd.qcut(
+                all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
+            )
+            bin_edges[0] = -np.inf
+            bin_edges[-1] = np.inf
+            final_tiers_arr = (
+                pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
+                .fillna(0).astype(int) + 1
+            )
+            best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
+        except ValueError:
+            pass
 
     if best_final_tiers is None:
         best_final_tiers = np.ones(len(features_df), dtype=int)
@@ -798,15 +788,15 @@ def run_classification():
         )
 
     # ------------------------------------------------------------------
-    # Ordinal regressors × k ∈ {4, 5, 6}  (Ridge / ElasticNet, RepeatedKFold)
+    # Ridge regressor × k ∈ {4, 5, 6}  (RepeatedKFold)
     # ------------------------------------------------------------------
-    print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
+    print("\nComparing Ridge regression models (RepeatedKFold)...")
     for n_tiers in [4, 5, 6]:
         reg_labels, dev = _run_regressor(features_df, X, lc_train, n_tiers)
-        print(f"  Regressor k={n_tiers}: deviance = {dev:.4f}")
+        print(f"  Ridge k={n_tiers}: deviance = {dev:.4f}")
         results.append(
             {
-                "model": "Regressor",
+                "model": "Ridge",
                 "k": n_tiers,
                 "deviance": dev,
                 "labels": reg_labels.copy(),
@@ -874,7 +864,7 @@ def run_classification():
             clf_split.fit(X_tr, y_tr)
             val_tiers = clf_split.predict(X_val)
 
-        elif best["model"] == "Regressor":
+        elif best["model"] == "Ridge":
             reg_split = Ridge(alpha=1.0)
             reg_split.fit(X_tr, c_tr)
             tr_preds = reg_split.predict(X_tr)
