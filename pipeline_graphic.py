@@ -1,8 +1,8 @@
 """Generate pipeline overview graphics for the insurance pricing project.
 
 Produces two PNGs in the repository root:
-  pipeline_overview_1_model_selection.png  – src_model_selection / classify_drivers.py
-  pipeline_overview_2_training.png         – train.py (production)
+  pipeline_overview_1_model_selection.png  - src_model_selection / classify_drivers.py
+  pipeline_overview_2_training.png         - train.py (production)
 
 Usage
 -----
@@ -20,10 +20,10 @@ BOX_W, BOX_H = 5.5, 1.0
 CX = FIG_W / 2  # centre x for all boxes
 
 # Colour palette
-C_DATA = "#AED6F1"  # light blue  – data files
-C_FEAT = "#A9DFBF"  # light green – feature engineering
-C_MODEL = "#FAD7A0"  # light orange – model / training
-C_OUTPUT = "#D2B4DE"  # light purple – outputs
+C_DATA = "#AED6F1"  # light blue  - data files
+C_FEAT = "#A9DFBF"  # light green - feature engineering
+C_MODEL = "#FAD7A0"  # light orange - model / training
+C_OUTPUT = "#D2B4DE"  # light purple - outputs
 C_ARROW = "#444444"
 
 LABEL_FONTSIZE = 12  # main box text

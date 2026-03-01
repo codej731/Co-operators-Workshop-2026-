@@ -40,13 +40,13 @@ Each trip record contains timestamped readings from the vehicle's on-board senso
 | `throttle_pos` | Throttle position (%) |
 | `kmpl` | Instantaneous fuel efficiency (km/L) |
 
-### 2. Feature Engineering – Quantile-Vector Encoding
+### 2. Feature Engineering - Quantile-Vector Encoding
 
 Rather than summarising each signal with a single statistic (e.g. mean speed), the **entire distribution** of each signal is captured per driver using a 21-point quantile grid: 0%, 5%, 10%, …, 100%.  This gives 21 features per signal × 9 signals + 1 trip-count feature = **190 features per driver**.
 
 **Why quantiles?**  A single mean value cannot distinguish, for example, a driver who occasionally drives very fast from one who drives at a consistently moderate speed.  The full quantile vector preserves the shape of the distribution, allowing the model to identify risky tail behaviour.
 
-### 3. Dimensionality Reduction – PCA
+### 3. Dimensionality Reduction - PCA
 
 The 190-dimensional quantile feature matrix is standardised (zero mean, unit variance) and reduced to **10 principal components (PCs)** using Principal Component Analysis (PCA).
 
@@ -54,17 +54,17 @@ The 190-dimensional quantile feature matrix is standardised (zero mean, unit var
 
 PCA finds linear combinations of the original 190 quantile features that capture the most variance across drivers.  The components are not individually labelled, but they can be interpreted as follows:
 
-- **PC1 (largest variance)** typically captures overall driving *intensity* – drivers with high PC1 scores tend to have higher speeds, higher RPM, and more aggressive acceleration/braking patterns.
+- **PC1 (largest variance)** typically captures overall driving *intensity* - drivers with high PC1 scores tend to have higher speeds, higher RPM, and more aggressive acceleration/braking patterns.
 - **PC2** typically captures a contrast between different *types* of risky behaviour, e.g. high-throttle / high-RPM driving versus hard-braking / high-z-acceleration driving.
 - **Remaining PCs** capture progressively more subtle distributional differences between drivers.
 
 The scatter plot of PC1 vs PC2 (report figure `03_pca_scatter.png`) shows how the six risk tiers separate in this reduced space.  Tiers that are well-separated in PCA space have meaningfully different driving profiles.
 
-> **Important:** PCA is used solely as a *dimensionality reduction preprocessing step*.  The final risk tier assigned to each driver is derived from the **Ordinal Classifier's predicted tier probabilities** (see below).  Because the Ordinal Classifier is trained on the PCA features, PCA indirectly influences the tier assignment – it determines the input representation that the classifier uses to model the ordered risk scale.  PCA improves numerical stability and reduces noise in those inputs; it does not directly assign or define the tiers.
+> **Important:** PCA is used solely as a *dimensionality reduction preprocessing step*.  The final risk tier assigned to each driver is derived from the **Ordinal Classifier's predicted tier probabilities** (see below).  Because the Ordinal Classifier is trained on the PCA features, PCA indirectly influences the tier assignment - it determines the input representation that the classifier uses to model the ordered risk scale.  PCA improves numerical stability and reduces noise in those inputs; it does not directly assign or define the tiers.
 
-### 4. Ordinal Classifier – Risk Tier Assignment
+### 4. Ordinal Classifier - Risk Tier Assignment
 
-A **statsmodels `OrderedModel`** (proportional-odds / ordered logit) is trained on the PCA features to directly predict each driver's **risk tier** (1–6) from historical loss-cost data.
+A **statsmodels `OrderedModel`** (proportional-odds / ordered logit) is trained on the PCA features to directly predict each driver's **risk tier** (1-6) from historical loss-cost data.
 
 #### What the Ordinal Classifier does
 
@@ -83,7 +83,7 @@ P(Tier = j) = P(Tier ≤ j) − P(Tier ≤ j−1)
 
 Each policy is assigned to the tier with the highest predicted probability.  Because the model directly outputs class probabilities over an ordered response, no post-hoc quantile binning of a continuous score is needed.
 
-- **Response variable:** ordered categorical tier label (1–6) derived by quantile-binning per-policy mean claim amounts
+- **Response variable:** ordered categorical tier label (1-6) derived by quantile-binning per-policy mean claim amounts
 - **Covariates:** 10 PCA components of the quantile-encoded telematics feature matrix
 - **Link function:** logistic (proportional-odds model)
 - **Cross-validation:** Stratified 5-fold CV is used during model selection to ensure out-of-fold (OOF) tier predictions are unbiased; stratification ensures every fold contains all tier levels (necessary for the threshold parameters to be estimable in each fold)
@@ -100,11 +100,11 @@ The `OrderedModel` is interpretable for the following reasons, which are importa
 
 3. **Proportional-odds property.**  Under the proportional-odds assumption, a single coefficient βₖ describes the effect of PC k on *all* tier transitions simultaneously.  This means each coefficient has a single, consistent interpretation: a one-unit increase in PC k changes the log-odds of being in a *higher* tier by βₖ, regardless of which tier boundary is being crossed.
 
-4. **No black-box components.**  The decision to assign a policy to a given tier is fully determined by the 10 PCA coefficients, the five threshold parameters, and the logistic function – all of which are printed and auditable.  There are no hidden layers, trees, or kernel functions that obscure the mapping from driving behaviour to risk tier.
+4. **No black-box components.**  The decision to assign a policy to a given tier is fully determined by the 10 PCA coefficients, the five threshold parameters, and the logistic function - all of which are printed and auditable.  There are no hidden layers, trees, or kernel functions that obscure the mapping from driving behaviour to risk tier.
 
 5. **Direct comparison with the GLM.**  Both the `OrderedModel` and the downstream Gamma-GLM use maximum-likelihood estimation with standard errors, AIC/BIC, and log-likelihood statistics.  Regulators and actuaries familiar with GLMs can apply the same interpretive framework to the ordinal model.
 
-### 5. Risk Tier Assignment – Ordinal Classifier Output
+### 5. Risk Tier Assignment - Ordinal Classifier Output
 
 The `OrderedModel` directly predicts a probability distribution over the six ordered tiers for each policy.  Each policy is assigned to the **most-probable tier** (argmax of the predicted probability vector).  Because the response is explicitly ordered, no post-hoc quantile binning is required.
 
@@ -119,7 +119,7 @@ The `OrderedModel` directly predicts a probability distribution over the six ord
 
 Tier labels are re-ordered by observed mean claim amount in the training set so that tier 1 always has the lowest mean and tier 6 the highest.  This ensures GLM tier coefficients are monotonically non-decreasing, which is required for actuarial coherence.
 
-### 6. Gamma-GLM – Loss Cost Prediction
+### 6. Gamma-GLM - Loss Cost Prediction
 
 The **driver_risk_tier** is combined with traditional rating factors (policy duration, no-claims discount, vehicle characteristics, driver age and sex) in a **Gamma Generalised Linear Model** with a log link:
 
@@ -155,7 +155,7 @@ Adding the driver risk tier reduces the model's Gamma-GLM deviance, confirming t
 |---|---|---|
 | 1 | `01_pipeline_overview.png` | End-to-end pipeline flow diagram |
 | 2 | `02_pca_explained_variance.png` | Cumulative explained variance vs number of PCA components |
-| 3 | `03_pca_scatter.png` | Policies plotted in PC1–PC2 space, coloured by risk tier |
+| 3 | `03_pca_scatter.png` | Policies plotted in PC1-PC2 space, coloured by risk tier |
 | 4 | `04_model_selection_deviance.png` | GLM test-set deviance comparison across all 19 candidate configurations (baseline + 3 KMeans + 3 GMM + 3 GBClassifier + 3 Ridge + 3 semi-supervised + 3 Ordinal) |
 | 5 | `05_tier_distribution.png` | Number of policies per risk tier (training set) |
 | 6 | `06_claim_by_tier.png` | Claim amount distribution by risk tier (box plots) |
@@ -233,5 +233,5 @@ The following limitations are acknowledged for transparency and should be addres
 │   ├── LC_train.csv                # Training loss-cost data (with risk tiers)
 │   ├── LC_test.csv                 # Test loss-cost data (with risk tiers)
 │   └── LC_test_predictions.csv     # Test-set predicted claim amounts
-└── report/                         # Generated PNG figures (01–15)
+└── report/                         # Generated PNG figures (01-15)
 ```

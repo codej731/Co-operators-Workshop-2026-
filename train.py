@@ -49,9 +49,9 @@ Usage
 
 Outputs
 -------
-- data/LC_train.csv            – updated with driver_risk_tier column
-- data/LC_test.csv             – updated with driver_risk_tier column
-- data/LC_test_predictions.csv – predicted claim amounts for the test set
+- data/LC_train.csv            - updated with driver_risk_tier column
+- data/LC_test.csv             - updated with driver_risk_tier column
+- data/LC_test_predictions.csv - predicted claim amounts for the test set
 """
 
 import warnings
@@ -114,7 +114,7 @@ _CATEGORICAL_COLS = [
 
 
 # ---------------------------------------------------------------------------
-# Step 1 – Feature engineering
+# Step 1 - Feature engineering
 # ---------------------------------------------------------------------------
 
 
@@ -167,7 +167,7 @@ def _engineer_features(telem: pd.DataFrame, train_policy_ids=None) -> pd.DataFra
     features = pd.DataFrame(records)
     num_cols = [c for c in features.columns if c != "PolicyID"]
 
-    # KNN imputation (k=5) – fitted on training policies only to prevent
+    # KNN imputation (k=5) - fitted on training policies only to prevent
     # test-set statistics from leaking into the imputed feature matrix.
     imputer = KNNImputer(n_neighbors=5)
     if train_policy_ids is not None:
@@ -181,7 +181,7 @@ def _engineer_features(telem: pd.DataFrame, train_policy_ids=None) -> pd.DataFra
 
 
 # ---------------------------------------------------------------------------
-# Step 2 – PCA
+# Step 2 - PCA
 # ---------------------------------------------------------------------------
 
 
@@ -225,7 +225,7 @@ def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
 
 
 # ---------------------------------------------------------------------------
-# Step 3 – Ridge regression tier assignment
+# Step 3 - Ridge regression tier assignment
 # ---------------------------------------------------------------------------
 
 
@@ -283,7 +283,7 @@ def _assign_tiers_ridge(
 
     # Derive tier boundaries from training predictions only.
     # Ridge quantile bins are already ordered by predicted log-claim
-    # (tier 1 = lowest, tier n_tiers = highest) – no further reordering needed.
+    # (tier 1 = lowest, tier n_tiers = highest) - no further reordering needed.
     _, bin_edges = pd.qcut(
         all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
     )
@@ -301,7 +301,7 @@ def _assign_tiers_ridge(
 
 
 # ---------------------------------------------------------------------------
-# Step 4 – Gamma-GLM fit and prediction
+# Step 4 - Gamma-GLM fit and prediction
 # ---------------------------------------------------------------------------
 
 

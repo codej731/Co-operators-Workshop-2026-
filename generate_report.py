@@ -16,22 +16,22 @@ Usage
 
 Figures produced
 ----------------
-01_pipeline_overview.png         – annotated flow diagram of the 5-step pipeline
-02_pca_explained_variance.png    – cumulative explained variance vs. n components
-03_pca_scatter.png               – policies in PC1–PC2 space coloured by risk tier
-04_model_selection_deviance.png  – GLM deviance for all 6 clustering configs + 3 supervised configs + baseline
-05_tier_distribution.png         – policy count per risk tier (train set)
-06_claim_by_tier.png             – claim amount box plots by risk tier
-07_glm_coefficients.png          – forest plot of risk-tier dummy coefficients
-08_deviance_improvement.png      – baseline vs. final model deviance comparison
-09_predicted_vs_actual.png       – predicted vs. actual claim amounts (both models)
-10_tier_driving_profiles_radar.png – radar chart of median signal values per tier
-11_tier_signal_distributions.png   – box plots of each key signal broken down by tier
-12_quantile_encoding.png           – illustration of quantile-level feature encoding
-13_quantile_level_selection.png    – GLM deviance vs. number of quantile levels (justifies 20)
-14_imputation_comparison.png       – median vs KNN imputation cross-validated deviance
-15_ridge_tier_assignment.png       – Ridge regression predictions → quantile bins → 6 risk tiers
-16_glm_held_out_comparison.png     – held-out LC GLM deviance and MAE for each tier assignment method
+01_pipeline_overview.png         - annotated flow diagram of the 5-step pipeline
+02_pca_explained_variance.png    - cumulative explained variance vs. n components
+03_pca_scatter.png               - policies in PC1-PC2 space coloured by risk tier
+04_model_selection_deviance.png  - GLM deviance for all 6 clustering configs + 3 supervised configs + baseline
+05_tier_distribution.png         - policy count per risk tier (train set)
+06_claim_by_tier.png             - claim amount box plots by risk tier
+07_glm_coefficients.png          - forest plot of risk-tier dummy coefficients
+08_deviance_improvement.png      - baseline vs. final model deviance comparison
+09_predicted_vs_actual.png       - predicted vs. actual claim amounts (both models)
+10_tier_driving_profiles_radar.png - radar chart of median signal values per tier
+11_tier_signal_distributions.png   - box plots of each key signal broken down by tier
+12_quantile_encoding.png           - illustration of quantile-level feature encoding
+13_quantile_level_selection.png    - GLM deviance vs. number of quantile levels (justifies 20)
+14_imputation_comparison.png       - median vs KNN imputation cross-validated deviance
+15_ridge_tier_assignment.png       - Ridge regression predictions → quantile bins → 6 risk tiers
+16_glm_held_out_comparison.png     - held-out LC GLM deviance and MAE for each tier assignment method
 """
 
 import os
@@ -70,7 +70,7 @@ FIGSIZE = (10, 6)  # default figure dimensions used throughout
 REPORT_DIR = "report"
 os.makedirs(REPORT_DIR, exist_ok=True)
 
-# Tier colour map – consistent across all figures that show individual tiers
+# Tier colour map - consistent across all figures that show individual tiers
 TIER_COLORS = {str(t): sns.color_palette("pastel")[t - 1] for t in range(1, 7)}
 
 # ---------------------------------------------------------------------------
@@ -80,7 +80,7 @@ TIER_COLORS = {str(t): sns.color_palette("pastel")[t - 1] for t in range(1, 7)}
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 # Reduced from 30 to 10 to address the large feature-to-observation ratio.
 # With 105 training policies, 10 components + 5 ordinal thresholds = 15
-# parameters gives ~7 observations per parameter – a much healthier ratio
+# parameters gives ~7 observations per parameter - a much healthier ratio
 # than the previous 35 parameters (30 components + 5 thresholds; ~3 obs/param).
 _PCA_N_COMPONENTS = 10
 _GMM_REG_COVAR = 1e-5
@@ -200,7 +200,7 @@ def build_pca_space(telem, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 1 – Pipeline overview
+# Figure 1 - Pipeline overview
 # ---------------------------------------------------------------------------
 
 
@@ -268,7 +268,7 @@ def fig_pipeline_overview():
 
 
 # ---------------------------------------------------------------------------
-# Figure 2 – PCA explained variance
+# Figure 2 - PCA explained variance
 # ---------------------------------------------------------------------------
 
 
@@ -310,7 +310,7 @@ def fig_pca_explained_variance(pca):
     ax.set_xlabel("Number of PCA Components", fontsize=11)
     ax.set_ylabel("Cumulative Explained Variance (%)", fontsize=11)
     ax.set_title(
-        "PCA – Cumulative Explained Variance of Quantile Features", fontsize=12
+        "PCA - Cumulative Explained Variance of Quantile Features", fontsize=12
     )
     ax.legend(fontsize=9)
     ax.set_xlim(1, n_full)
@@ -324,7 +324,7 @@ def fig_pca_explained_variance(pca):
 
 
 # ---------------------------------------------------------------------------
-# Figure 3 – Policies in PCA space
+# Figure 3 - Policies in PCA space
 # ---------------------------------------------------------------------------
 
 
@@ -367,7 +367,7 @@ def fig_pca_scatter(features_df, X_pca, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 4 – Model selection deviance comparison
+# Figure 4 - Model selection deviance comparison
 # ---------------------------------------------------------------------------
 
 
@@ -595,7 +595,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
             )
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
-    ax.set_title("Model Selection – GLM Deviance by Configuration", fontsize=13)
+    ax.set_title("Model Selection - GLM Deviance by Configuration", fontsize=13)
     ax.legend(fontsize=9)
     ax.set_ylim(bottom=min(valid_deviances) - 1)
 
@@ -631,7 +631,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 5 – Risk tier distribution
+# Figure 5 - Risk tier distribution
 # ---------------------------------------------------------------------------
 
 
@@ -660,7 +660,7 @@ def fig_tier_distribution(lc_train):
 
     ax.set_xlabel("Driver Risk Tier", fontsize=11)
     ax.set_ylabel("Number of Policies", fontsize=11)
-    ax.set_title("Risk Tier Distribution (Training Set – 105 Policies)", fontsize=12)
+    ax.set_title("Risk Tier Distribution (Training Set - 105 Policies)", fontsize=12)
     ax.set_xticks(counts.index)
 
     fig.tight_layout()
@@ -671,7 +671,7 @@ def fig_tier_distribution(lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 6 – Claim amount by risk tier
+# Figure 6 - Claim amount by risk tier
 # ---------------------------------------------------------------------------
 
 
@@ -722,7 +722,7 @@ def fig_claim_by_tier(lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 7 – GLM coefficient forest plot (risk tier dummies)
+# Figure 7 - GLM coefficient forest plot (risk tier dummies)
 # ---------------------------------------------------------------------------
 
 
@@ -767,7 +767,7 @@ def fig_glm_coefficients(lc_train):
     ax.set_yticks(list(y_pos))
     ax.set_yticklabels(labels, fontsize=10)
     ax.set_xlabel("Log-scale Coefficient (Gamma-GLM)", fontsize=11)
-    ax.set_title("GLM Coefficients – Driver Risk Tier Dummies", fontsize=13)
+    ax.set_title("GLM Coefficients - Driver Risk Tier Dummies", fontsize=13)
 
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "07_glm_coefficients.png")
@@ -778,7 +778,7 @@ def fig_glm_coefficients(lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 8 – Baseline vs final deviance
+# Figure 8 - Baseline vs final deviance
 # ---------------------------------------------------------------------------
 
 
@@ -843,7 +843,7 @@ def fig_deviance_improvement(baseline_dev, final_dev):
 
 
 # ---------------------------------------------------------------------------
-# Figure 9 – Predicted vs actual (baseline vs new model)
+# Figure 9 - Predicted vs actual (baseline vs new model)
 # ---------------------------------------------------------------------------
 
 
@@ -886,7 +886,7 @@ def fig_predicted_vs_actual(lc_train):
         ax.legend(fontsize=9)
 
     fig.suptitle(
-        "Predicted vs. Actual Claim Amounts – In-Sample (Training Set)\n"
+        "Predicted vs. Actual Claim Amounts - In-Sample (Training Set)\n"
         "Note: r values reflect in-sample fit; out-of-sample deviance is "
         "reported via cross-validation in Figure 04.",
         fontsize=11,
@@ -909,13 +909,13 @@ def build_per_policy_signals(telem, lc_train):
 
     Signals computed
     ----------------
-    speed_median       – median GPS speed (km/h)
-    accel_mag_median   – median accelerometer magnitude (overall g-force)
-    z_accel_p95        – 95th-percentile z-axis accel (aggressive braking/acceleration proxy)
-    rpm_median         – median engine RPM
-    engine_load_median – median engine load (%)
-    throttle_median    – median throttle position (%)
-    kmpl_median        – median fuel efficiency (km/L); 0 replaced with NaN
+    speed_median       - median GPS speed (km/h)
+    accel_mag_median   - median accelerometer magnitude (overall g-force)
+    z_accel_p95        - 95th-percentile z-axis accel (aggressive braking/acceleration proxy)
+    rpm_median         - median engine RPM
+    engine_load_median - median engine load (%)
+    throttle_median    - median throttle position (%)
+    kmpl_median        - median fuel efficiency (km/L); 0 replaced with NaN
 
     The z_accel_p95 column intentionally captures the *tail* of the
     z-acceleration distribution rather than its median, because extreme events
@@ -949,7 +949,7 @@ def build_per_policy_signals(telem, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 10 – Driving profile radar chart
+# Figure 10 - Driving profile radar chart
 # ---------------------------------------------------------------------------
 
 _SIGNAL_LABELS = {
@@ -1032,7 +1032,7 @@ def fig_tier_driving_profiles_radar(sig_df):
 
 
 # ---------------------------------------------------------------------------
-# Figure 11 – Per-signal distributions by tier
+# Figure 11 - Per-signal distributions by tier
 # ---------------------------------------------------------------------------
 
 
@@ -1086,7 +1086,7 @@ def fig_tier_signal_distributions(sig_df):
 
 
 # ---------------------------------------------------------------------------
-# Figure 12 – Quantile encoding illustration
+# Figure 12 - Quantile encoding illustration
 # ---------------------------------------------------------------------------
 
 
@@ -1111,7 +1111,7 @@ def fig_quantile_encoding(telem):
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
 
-    # Left panel – KDE + quantile tick marks
+    # Left panel - KDE + quantile tick marks
     ax_kde = axes[0]
     from matplotlib.ticker import AutoMinorLocator
 
@@ -1154,7 +1154,7 @@ def fig_quantile_encoding(telem):
     ax_kde.legend(fontsize=9)
     ax_kde.xaxis.set_minor_locator(AutoMinorLocator())
 
-    # Right panel – the 21 quantile values as a feature vector
+    # Right panel - the 21 quantile values as a feature vector
     ax_feat = axes[1]
     bar_colors = ["#cc4444" if lvl in (0.0, 0.5, 1.0) else palette[1] for lvl in levels]
     x_labels = [f"{int(round(l * 100))}%" for l in levels]
@@ -1195,7 +1195,7 @@ def fig_quantile_encoding(telem):
 
 
 # ---------------------------------------------------------------------------
-# Figure 13 – Quantile level selection (justify 20 intervals / 21 points)
+# Figure 13 - Quantile level selection (justify 20 intervals / 21 points)
 # ---------------------------------------------------------------------------
 
 
@@ -1350,9 +1350,9 @@ def fig_quantile_level_selection(telem, lc_train):
     ax.legend(handles=[winner_patch, other_patch], fontsize=9)
 
     ax.set_xlabel("Quantile-Grid Resolution", fontsize=11)
-    ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
+    ax.set_ylabel("Gamma-GLM Deviance - OOF (lower = better)", fontsize=11)
     ax.set_title(
-        "Quantile-Interval Selection – OOF Deviance vs. Grid Resolution", fontsize=13
+        "Quantile-Interval Selection - OOF Deviance vs. Grid Resolution", fontsize=13
     )
     valid = [d for d in deviances if not np.isnan(d)]
     if valid:
@@ -1366,7 +1366,7 @@ def fig_quantile_level_selection(telem, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 14 – Imputation strategy comparison
+# Figure 14 - Imputation strategy comparison
 # ---------------------------------------------------------------------------
 
 
@@ -1507,7 +1507,7 @@ def fig_imputation_comparison(telem, lc_train):
     other_patch = mpatches.Patch(color=palette[0], label="Other strategy")
     ax.legend(handles=[winner_patch, other_patch], fontsize=9)
 
-    ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
+    ax.set_ylabel("Gamma-GLM Deviance - OOF (lower = better)", fontsize=11)
     ax.set_title("Imputation Strategy Comparison", fontsize=13)
     valid = [d for d in bar_deviances if not np.isnan(d)]
     if valid:
@@ -1568,7 +1568,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
 
-    # Left panel – sorted predictions coloured by tier
+    # Left panel - sorted predictions coloured by tier
     ax_left = axes[0]
     sorted_idx = np.argsort(train_preds)
     sorted_preds = train_preds[sorted_idx]
@@ -1591,10 +1591,10 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 
     ax_left.set_xlabel("Policy rank (sorted by Ridge score)", fontsize=11)
     ax_left.set_ylabel("Ridge Predicted Claim Amount", fontsize=11)
-    ax_left.set_title("Step 1 – Sort by Ridge Score", fontsize=12, fontweight="bold")
+    ax_left.set_title("Step 1 - Sort by Ridge Score", fontsize=12, fontweight="bold")
     ax_left.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
 
-    # Right panel – policy count per tier
+    # Right panel - policy count per tier
     ax_right = axes[1]
     tier_vals, counts = np.unique(tiers, return_counts=True)
     bars = ax_right.bar(
@@ -1615,7 +1615,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     ax_right.set_xlabel("Risk Tier", fontsize=11)
     ax_right.set_ylabel("Number of Policies", fontsize=11)
     ax_right.set_title(
-        "Step 2 – Quantile Bins → 6 Tiers", fontsize=12, fontweight="bold"
+        "Step 2 - Quantile Bins → 6 Tiers", fontsize=12, fontweight="bold"
     )
 
     fig.suptitle(
@@ -1631,7 +1631,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 
 
 # ---------------------------------------------------------------------------
-# Figure 16 – LC GLM held-out performance by tier assignment method
+# Figure 16 - LC GLM held-out performance by tier assignment method
 # ---------------------------------------------------------------------------
 
 
@@ -1738,7 +1738,7 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     method_devs.append(d)
     method_maes.append(m)
 
-    # GBClassifier k=4 (StratifiedKFold OOF) – fold-level tier labels
+    # GBClassifier k=4 (StratifiedKFold OOF) - fold-level tier labels
     n_tiers = 4
     global_tiers_gb = (
         pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int)

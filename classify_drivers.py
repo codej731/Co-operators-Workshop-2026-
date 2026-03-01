@@ -1,6 +1,6 @@
 """Driver behavior classification from telematics data.
 
-Classifies the 105 policies into risk tiers (1–6) using per-policy behavioral
+Classifies the 105 policies into risk tiers (1-6) using per-policy behavioral
 features engineered from raw telematics records.  Both an unsupervised and a
 supervised approach are evaluated; the configuration with the lowest Gamma-GLM
 **test-set** deviance is selected.
@@ -10,12 +10,12 @@ Model-selection objective
 Each candidate configuration is scored using the **test error of the GLM**
 rather than its training deviance.  The three-part evaluation loop is:
 
-1. **Predict risk tier** – assign each training policy to a risk tier using
+1. **Predict risk tier** - assign each training policy to a risk tier using
    the candidate model (KMeans / GMM / GBClassifier / Ridge / SemiSupervised).
-2. **Fit and predict on the GLM** – fit the fixed Gamma-GLM (including
+2. **Fit and predict on the GLM** - fit the fixed Gamma-GLM (including
    ``driver_risk_tier`` as a covariate) on 80 % of the loss-cost training
    policies, then predict on the held-out 20 %.
-3. **Update weights** – record the Gamma deviance on the test split as the
+3. **Update weights** - record the Gamma deviance on the test split as the
    objective; the configuration with the lowest test deviance is selected.
 
 This avoids in-sample inflation: the GLM is evaluated on data it was not
@@ -24,20 +24,20 @@ generalises.
 
 Unsupervised path
 -----------------
-1. Feature engineering – for each telematics signal (speed, accelerometer
+1. Feature engineering - for each telematics signal (speed, accelerometer
    magnitude, longitudinal acceleration, RPM, engine load, throttle, km/L)
    the full empirical distribution is encoded as an evenly-spaced quantile
    vector (21 points from 0% to 100% in steps of 5%).  Trip count is added
    as a volume feature.
 
-2. Dimensionality reduction – PCA (30 components) is applied to the
+2. Dimensionality reduction - PCA (30 components) is applied to the
    standardised quantile matrix.
 
-3. Model comparison – KMeans and Gaussian-Mixture models are fitted with
+3. Model comparison - KMeans and Gaussian-Mixture models are fitted with
    k ∈ {4, 5, 6} clusters on the PCA components.  Each configuration is
    scored by Gamma-GLM test-set deviance (step 2 of the objective loop).
 
-4. Cluster ordering – within the winning configuration the mapping of raw
+4. Cluster ordering - within the winning configuration the mapping of raw
    cluster labels to ordered risk tiers (1 = safest, k = riskiest) is
    chosen by exhaustive permutation search over the GLM test-set deviance
    objective (at most 720 permutations for k = 6).
@@ -79,7 +79,7 @@ Four supervised / semi-supervised families are compared:
    averaged across repeats before quantile-binning.
 4. The final model is retrained on all training policies.
 
-**Ordinal classifier (statsmodels OrderedModel – ordered logit)**
+**Ordinal classifier (statsmodels OrderedModel - ordered logit)**
 1. Mean claim amount per policy is quantile-binned into k ∈ {4, 5, 6}
    ordered tiers which become the response for the proportional-odds model.
 2. ``statsmodels.miscmodels.ordinal_model.OrderedModel`` with a logistic
@@ -147,7 +147,7 @@ _PCA_N_COMPONENTS = 10
 GMM_REG_COVAR = 1e-5
 
 # ---------------------------------------------------------------------------
-# GLM definition (fixed – must not be modified)
+# GLM definition (fixed - must not be modified)
 # ---------------------------------------------------------------------------
 
 _BASE_FORMULA = (
@@ -194,10 +194,10 @@ def _glm_test_deviance(df: pd.DataFrame, extra_cats: list[str] | None = None) ->
     This is the main model-selection objective.  The three-part evaluation
     loop is:
 
-    1. **Predict risk tier** – handled by the calling function.
-    2. **Fit and predict on the GLM** – fit the GLM on 80 % of the
+    1. **Predict risk tier** - handled by the calling function.
+    2. **Fit and predict on the GLM** - fit the GLM on 80 % of the
        (policy-level) LC training data, then predict on the held-out 20 %.
-    3. **Return test deviance** – the Gamma deviance on the test split is
+    3. **Return test deviance** - the Gamma deviance on the test split is
        used to select the best configuration.
 
     The split is at the *policy* level (not at the row level) to prevent
@@ -663,7 +663,7 @@ def _run_regressor(
     """Assign risk tiers via Ridge regression on PCA features.
 
     Regression targets are the continuous per-policy mean claim amounts, so
-    the model output is inherently ordered – no separate ordering step is
+    the model output is inherently ordered - no separate ordering step is
     needed.  OOF predictions are averaged across repeats before being
     quantile-binned into ``n_tiers`` balanced risk tiers.
 
@@ -1094,7 +1094,7 @@ def run_classification():
             try:
                 dev = _glm_test_deviance(df, extra_cats=["driver_risk_tier"])
             except Exception as exc:
-                print(f"  {model_name} k={n_clusters}: FAILED – {exc}")
+                print(f"  {model_name} k={n_clusters}: FAILED - {exc}")
                 dev = float("inf")
 
             print(f"  {model_name} k={n_clusters}: deviance = {dev:.4f}")
