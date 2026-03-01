@@ -30,8 +30,11 @@ Pipeline steps
 5. Quantile-bin training predictions into k risk tiers; apply the same bin
    edges to all policies (train + test) to assign driver_risk_tier.
 6. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
-7. Fit the Gamma-GLM with driver_risk_tier and all policy covariates.
-8. Produce test-set predictions in data/LC_test_predictions.csv.
+7. Perform a stratified 90-10 train-validation split of LC_train (stratified
+   by driver_risk_tier) to validate the Gamma-GLM before final training.
+8. Fit the final Gamma-GLM on the full LC_train data with driver_risk_tier
+   and all policy covariates.
+9. Produce test-set predictions in data/LC_test_predictions.csv.
 
 Usage
 -----
@@ -53,6 +56,7 @@ import statsmodels.formula.api as smf
 from sklearn.decomposition import PCA
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import Ridge
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from src.data.loaders import load_telematics, load_test, load_train
@@ -239,6 +243,11 @@ def _assign_tiers_ridge(
 def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     """Fit Gamma-GLM on training data and produce test-set predictions.
 
+    A stratified 90-10 split of ``lc_train`` is used to validate the GLM
+    before the final model is trained on the full training set.  Stratification
+    is performed on ``driver_risk_tier`` so that each tier is represented
+    proportionally in both the training and validation subsets.
+
     Parameters
     ----------
     lc_train : pd.DataFrame
@@ -259,6 +268,46 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     for col in categorical_cols:
         train[col] = train[col].astype("category")
 
+    # ------------------------------------------------------------------
+    # Stratified 90-10 train-validation split for model validation.
+    # Stratify by driver_risk_tier to preserve tier proportions in both
+    # the training and validation subsets.  Cross-validation was already
+    # performed during model selection, so a single large split suffices.
+    # ------------------------------------------------------------------
+    glm_train, glm_val = train_test_split(
+        train,
+        test_size=0.10,
+        random_state=42,
+        stratify=train["driver_risk_tier"],
+    )
+
+    val_model = smf.glm(
+        formula=formula,
+        data=glm_train,
+        family=sm.families.Gamma(link=sm.families.links.Log()),
+    )
+    val_result = val_model.fit()
+
+    val_preds = val_result.predict(glm_val)
+    val_actuals = glm_val["claim_amount"].values
+    val_mae = np.mean(np.abs(val_actuals - val_preds))
+    # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
+    # Guard against non-positive values (Gamma GLM requires strictly positive
+    # actuals; Log link guarantees positive predictions).
+    valid = (val_actuals > 0) & (val_preds > 0)
+    val_deviance = 2.0 * np.sum(
+        np.log(val_preds[valid] / val_actuals[valid])
+        + (val_actuals[valid] - val_preds[valid]) / val_preds[valid]
+    )
+    print("\n--- Validation split results (90-10, stratified by driver_risk_tier) ---")
+    print(f"  Validation set size : {len(glm_val)}")
+    print(f"  Gamma deviance      : {val_deviance:.4f}")
+    print(f"  MAE                 : {val_mae:.4f}")
+    print("------------------------------------------------------------------------\n")
+
+    # ------------------------------------------------------------------
+    # Final model: fit on the full LC_train data for test-set predictions.
+    # ------------------------------------------------------------------
     model = smf.glm(
         formula=formula,
         data=train,

@@ -1,5 +1,7 @@
+import numpy as np
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from sklearn.model_selection import train_test_split
 
 from src.data.loaders import load_test, load_train
 
@@ -24,6 +26,47 @@ def run_model():
                  pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + 
                  vh_fuel + vh_type + vh_speed + vh_value + vh_weight + driver_risk_tier"""
 
+    # ------------------------------------------------------------------
+    # Stratified 90-10 train-validation split for model validation.
+    # Stratify by driver_risk_tier to preserve tier proportions in both
+    # the training and validation subsets.  Cross-validation was already
+    # performed during model selection, so a single large split is
+    # sufficient here.
+    # ------------------------------------------------------------------
+    glm_train, glm_val = train_test_split(
+        Loss_Cost_data,
+        test_size=0.10,
+        random_state=42,
+        stratify=Loss_Cost_data["driver_risk_tier"],
+    )
+
+    val_model = smf.glm(
+        formula=formula,
+        data=glm_train,
+        family=sm.families.Gamma(link=sm.families.links.Log()),
+    )
+    val_result = val_model.fit()
+
+    val_preds = val_result.predict(glm_val)
+    val_actuals = glm_val["claim_amount"].values
+    val_mae = np.mean(np.abs(val_actuals - val_preds))
+    # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
+    # Guard against non-positive values (Gamma GLM requires strictly positive
+    # actuals; Log link guarantees positive predictions).
+    valid = (val_actuals > 0) & (val_preds > 0)
+    val_deviance = 2.0 * np.sum(
+        np.log(val_preds[valid] / val_actuals[valid])
+        + (val_actuals[valid] - val_preds[valid]) / val_preds[valid]
+    )
+    print("\n--- Validation split results (90-10, stratified by driver_risk_tier) ---")
+    print(f"  Validation set size : {len(glm_val)}")
+    print(f"  Gamma deviance      : {val_deviance:.4f}")
+    print(f"  MAE                 : {val_mae:.4f}")
+    print("------------------------------------------------------------------------\n")
+
+    # ------------------------------------------------------------------
+    # Final model: fit on the full LC_train data for test-set predictions.
+    # ------------------------------------------------------------------
     model = smf.glm(
         formula=formula,
         data=Loss_Cost_data,
