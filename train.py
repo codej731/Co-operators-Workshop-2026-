@@ -88,7 +88,7 @@ _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 _PCA_N_COMPONENTS = 30
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -107,7 +107,9 @@ _CATEGORICAL_COLS = [
 # Step 1 – Feature engineering
 # ---------------------------------------------------------------------------
 
-def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
+def _engineer_features(
+    telem: pd.DataFrame, train_policy_ids=None
+) -> pd.DataFrame:
     """Return a per-policy feature matrix using full empirical distributions.
 
     For each telematics signal, the complete distribution is captured via an
@@ -116,6 +118,15 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
     equal-width intervals.  Each signal therefore contributes 21 features to
     the feature matrix.  With 9 signals this gives 9 × 21 = 189 distributional
     features, plus the scalar n_trips count = 190 features per policy.
+
+    Parameters
+    ----------
+    telem : pd.DataFrame
+        Raw telematics records (all policies).
+    train_policy_ids : array-like, optional
+        PolicyIDs of training policies.  The KNNImputer is fitted only on
+        these rows to avoid leaking test-set statistics into imputation.
+        If None, all rows are used (not recommended for train/test settings).
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
@@ -147,10 +158,15 @@ def _engineer_features(telem: pd.DataFrame) -> pd.DataFrame:
     features = pd.DataFrame(records)
     num_cols = [c for c in features.columns if c != "PolicyID"]
 
-    # KNN imputation (k=5) – use the strategy favored by the model-selection
-    # comparison in src_model_selection/classify_drivers.py.
+    # KNN imputation (k=5) – fitted on training policies only to prevent
+    # test-set statistics from leaking into the imputed feature matrix.
     imputer = KNNImputer(n_neighbors=5)
-    features[num_cols] = imputer.fit_transform(features[num_cols])
+    if train_policy_ids is not None:
+        train_mask = features["PolicyID"].isin(train_policy_ids)
+        imputer.fit(features.loc[train_mask, num_cols])
+    else:
+        imputer.fit(features[num_cols])
+    features[num_cols] = imputer.transform(features[num_cols])
 
     return features
 
@@ -325,10 +341,11 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         formula=formula,
         data=glm_train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(glm_train["pol_duration"]),
     )
     val_result = val_model.fit()
 
-    val_preds = val_result.predict(glm_val)
+    val_preds = val_result.predict(glm_val, offset=np.log(glm_val["pol_duration"]))
     val_actuals = glm_val["claim_amount"].values
     val_mae = np.mean(np.abs(val_actuals - val_preds))
     # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
@@ -352,6 +369,7 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         formula=formula,
         data=train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(train["pol_duration"]),
     )
     result = model.fit()
     print(result.summary())
@@ -389,7 +407,9 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         if col in test.columns:
             test[col] = test[col].astype("category")
 
-    test["predicted_claim_amount"] = result.predict(test)
+    test["predicted_claim_amount"] = result.predict(
+        test, offset=np.log(test["pol_duration"])
+    )
     return result, test
 
 
@@ -414,7 +434,9 @@ def main():
     # Feature engineering
     # ------------------------------------------------------------------
     print("\nEngineering per-policy features...")
-    features_df = _engineer_features(telem)
+    features_df = _engineer_features(
+        telem, train_policy_ids=lc_train["PolicyID"].unique()
+    )
 
     # ------------------------------------------------------------------
     # PCA

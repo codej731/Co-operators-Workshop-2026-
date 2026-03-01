@@ -151,7 +151,7 @@ GMM_REG_COVAR = 1e-5
 # ---------------------------------------------------------------------------
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -181,6 +181,7 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
         formula=formula,
         data=df,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(df["pol_duration"]),
     )
     result = model.fit(disp=False)
     return result.deviance
@@ -249,10 +250,13 @@ def _glm_test_deviance(
         formula=formula,
         data=df_train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
+        offset=np.log(df_train["pol_duration"]),
     )
     result = model.fit(disp=False)
 
-    test_preds = np.asarray(result.predict(df_test))
+    test_preds = np.asarray(
+        result.predict(df_test, offset=np.log(df_test["pol_duration"]))
+    )
     test_actuals = df_test["claim_amount"].values
     valid = (test_actuals > 0) & (test_preds > 0)
     if not valid.any():
@@ -277,6 +281,7 @@ def _glm_test_deviance(
 def engineer_features(
     telem: pd.DataFrame,
     impute: str = "median",
+    train_policy_ids=None,
 ) -> pd.DataFrame:
     """Return a per-policy feature matrix using full empirical distributions.
 
@@ -317,6 +322,12 @@ def engineer_features(
         k=5 is the sklearn default and a well-established starting point
         that balances variance reduction (more neighbours) against potential
         bias from dissimilar policies (fewer neighbours).
+    train_policy_ids : array-like, optional
+        PolicyIDs of training policies.  When ``impute="knn"``, the
+        KNNImputer is fitted on these rows only to prevent test-set
+        statistics from leaking into the imputed feature matrix.
+        If None, all rows are used for fitting (not recommended for
+        train/test settings).
     """
     records = []
     for policy_id, grp in telem.groupby("PolicyID"):
@@ -349,8 +360,15 @@ def engineer_features(
     num_cols = [c for c in features.columns if c != "PolicyID"]
 
     if impute == "knn":
+        # Fit the KNNImputer on training policies only to avoid leaking
+        # test-set statistics into the imputed feature matrix.
         imputer = KNNImputer(n_neighbors=5)
-        features[num_cols] = imputer.fit_transform(features[num_cols])
+        if train_policy_ids is not None:
+            train_mask = features["PolicyID"].isin(train_policy_ids)
+            imputer.fit(features.loc[train_mask, num_cols])
+        else:
+            imputer.fit(features[num_cols])
+        features[num_cols] = imputer.transform(features[num_cols])
     else:
         # Default: median imputation
         features[num_cols] = features[num_cols].fillna(features[num_cols].median())
@@ -388,28 +406,34 @@ def compare_imputation(
     """
     results = {}
     for strategy in ("median", "knn"):
-        features_df = engineer_features(telem, impute=strategy)
+        train_pids = lc_train["PolicyID"].unique()
+        features_df = engineer_features(
+            telem, impute=strategy, train_policy_ids=train_pids
+        )
         feat_cols = [c for c in features_df.columns if c != "PolicyID"]
-
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(features_df[feat_cols])
-        pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-        X_pca = pca.fit_transform(X_scaled)
 
         claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
         train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
-        X_train = X_pca[train_mask]
+        raw_train_features = features_df.loc[train_mask, feat_cols].values
         policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
         claims_train = claim_by_policy.loc[policy_ids_train].values
         n_tr = len(policy_ids_train)
 
+        # Re-fit StandardScaler and PCA inside every CV fold so that
+        # validation-fold statistics never contaminate the preprocessing step.
         rkf = RepeatedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=42)
         oof_sum = np.zeros(n_tr)
         oof_count = np.zeros(n_tr)
-        for tr_idx, val_idx in rkf.split(X_train):
+        for tr_idx, val_idx in rkf.split(raw_train_features):
+            scaler_fold = StandardScaler()
+            X_fold_tr = scaler_fold.fit_transform(raw_train_features[tr_idx])
+            X_fold_val = scaler_fold.transform(raw_train_features[val_idx])
+            pca_fold = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
+            X_fold_tr = pca_fold.fit_transform(X_fold_tr)
+            X_fold_val = pca_fold.transform(X_fold_val)
             reg = Ridge(alpha=1.0)
-            reg.fit(X_train[tr_idx], np.log(claims_train[tr_idx]))
-            oof_sum[val_idx] += reg.predict(X_train[val_idx])
+            reg.fit(X_fold_tr, np.log(claims_train[tr_idx]))
+            oof_sum[val_idx] += reg.predict(X_fold_val)
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
 
@@ -791,11 +815,11 @@ def _run_ordinal_classifier(
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
-    # Quantile-bin continuous claim amounts into n_tiers ordered categories.
-    # These integer labels (1 … n_tiers) become the ordered response for the
-    # ordinal model.  Using quantile boundaries ensures balanced tier sizes,
-    # which is important with only ~105 training policies.
-    tier_labels = (
+    # Derive tier labels from the full training set for the initial stratification
+    # key (needed to ensure each fold contains all tier levels).  Inside each
+    # CV fold, tier boundaries are re-derived from the fold's training data only,
+    # so validation-fold claim amounts do not contaminate the label construction.
+    global_tier_labels = (
         pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
         .astype(int) + 1
     )
@@ -804,12 +828,21 @@ def _run_ordinal_classifier(
     # StratifiedKFold ensures every fold contains all tier levels, which is
     # necessary for OrderedModel to converge (it needs each category in the
     # training data to estimate its threshold parameter).
+    # Inside each fold, tier boundaries are re-computed from the training split
+    # only so that validation-fold claim amounts do not leak into the labels.
     oof_tiers = np.zeros(len(policy_ids_train), dtype=int)
     skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=42)
-    for train_idx, val_idx in skf.split(X_train_all, tier_labels):
+    for train_idx, val_idx in skf.split(X_train_all, global_tier_labels):
+        # Re-bin using only the fold's training split claims
+        fold_tier_labels = (
+            pd.qcut(
+                claims_train[train_idx], q=n_tiers,
+                labels=False, duplicates="drop",
+            ).astype(int) + 1
+        )
         y_tr = pd.Series(
             pd.Categorical(
-                tier_labels[train_idx], categories=categories, ordered=True
+                fold_tier_labels, categories=categories, ordered=True
             )
         )
         ord_model_cv = OrderedModel(y_tr, X_train_all[train_idx], distr="logit")
@@ -818,7 +851,7 @@ def _run_ordinal_classifier(
             proba_cv = ord_result_cv.predict(X_train_all[val_idx])
             oof_tiers[val_idx] = proba_cv.argmax(axis=1) + 1
         except Exception:
-            oof_tiers[val_idx] = tier_labels[val_idx]  # fallback if optimisation fails
+            oof_tiers[val_idx] = global_tier_labels[val_idx]  # fallback if optimisation fails
 
     # GLM deviance on OOF predictions (the score used for model selection)
     policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
@@ -835,7 +868,7 @@ def _run_ordinal_classifier(
     # contribution to risk-tier assignment.
     # ------------------------------------------------------------------
     y_all = pd.Series(
-        pd.Categorical(tier_labels, categories=categories, ordered=True)
+        pd.Categorical(global_tier_labels, categories=categories, ordered=True)
     )
     ord_model_final = OrderedModel(y_all, X_train_all, distr="logit")
     try:
@@ -877,19 +910,27 @@ def run_classification():
     )
 
     print(f"\nEngineering per-policy features (impute='{winner_impute}')...")
-    features_df = engineer_features(telem, impute=winner_impute)
+    features_df = engineer_features(
+        telem, impute=winner_impute,
+        train_policy_ids=lc_train["PolicyID"].unique(),
+    )
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
 
-    # Standardise the quantile-distribution feature matrix
+    # Standardise the quantile-distribution feature matrix.
+    # Fit scaler and PCA on training policies only to avoid leaking test-set
+    # statistics into preprocessing.
+    train_feat_mask = features_df["PolicyID"].isin(lc_train["PolicyID"].unique())
     scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(features_df[feature_cols])
+    scaler.fit(features_df.loc[train_feat_mask, feature_cols])
+    X_scaled = scaler.transform(features_df[feature_cols])
 
     # Learn a compact representation via PCA.
     # _PCA_N_COMPONENTS principal components are retained; PCA discovers which
     # linear combinations of the full quantile-distribution features separate
     # policies most, without any hand-picked statistics.
     pca = PCA(n_components=_PCA_N_COMPONENTS, random_state=42)
-    X = pca.fit_transform(X_scaled)
+    pca.fit(X_scaled[train_feat_mask.values])
+    X = pca.transform(X_scaled)
     print(
         f"  PCA: {len(feature_cols)} quantile features → {X.shape[1]} components "
         f"({pca.explained_variance_ratio_.sum():.1%} variance retained)"
