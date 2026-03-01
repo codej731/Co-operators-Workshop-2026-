@@ -95,8 +95,10 @@ def run_model():
     tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
     tier_coefs = tier_rows["Coef."].sort_index()
     if len(tier_coefs) > 1:
-        if not all(tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
-                   for i in range(len(tier_coefs) - 1)):
+        if not all(
+            tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
+            for i in range(len(tier_coefs) - 1)
+        ):
             print(
                 "\n⚠  WARNING: driver_risk_tier GLM coefficients are NOT "
                 "monotonically non-decreasing.  Review tier boundaries.\n"
@@ -122,4 +124,3 @@ def run_model():
 
 if __name__ == "__main__":
     run_model()
-

@@ -44,7 +44,6 @@ import pandas as pd
 import seaborn as sns
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
-from statsmodels.miscmodels.ordinal_model import OrderedModel
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.ensemble import GradientBoostingClassifier
@@ -53,8 +52,9 @@ from sklearn.linear_model import Ridge
 from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import RepeatedKFold, StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
+from statsmodels.miscmodels.ordinal_model import OrderedModel
 
-from src.data.loaders import load_telematics, load_test, load_train
+from src.data.loaders import load_telematics, load_train
 
 warnings.filterwarnings("ignore")
 
@@ -65,7 +65,7 @@ warnings.filterwarnings("ignore")
 sns.set_style("whitegrid")
 sns.set_palette("pastel")
 
-FIGSIZE = (10, 6)          # default figure dimensions used throughout
+FIGSIZE = (10, 6)  # default figure dimensions used throughout
 REPORT_DIR = "report"
 os.makedirs(REPORT_DIR, exist_ok=True)
 
@@ -88,14 +88,19 @@ _BASE_FORMULA = (
 _FULL_FORMULA = _BASE_FORMULA + " + driver_risk_tier"
 
 _CATEGORICAL_COLS = [
-    "pol_pay_freq", "pol_payd", "pol_usage",
-    "drv_sex1", "vh_fuel", "vh_type",
+    "pol_pay_freq",
+    "pol_payd",
+    "pol_usage",
+    "drv_sex1",
+    "vh_fuel",
+    "vh_type",
 ]
 
 
 # ---------------------------------------------------------------------------
 # Helper: fit GLM and return result object
 # ---------------------------------------------------------------------------
+
 
 def _fit_glm(df: pd.DataFrame, formula: str, extra_cats=None):
     df = df.copy()
@@ -144,6 +149,7 @@ def _deviance_only(df):
 # Build feature matrix + PCA (shared across multiple figures)
 # ---------------------------------------------------------------------------
 
+
 def build_pca_space(telem, lc_train):
     """Return (features_df, X_pca, pca, scaler).
 
@@ -157,15 +163,15 @@ def build_pca_space(telem, lc_train):
         x, y, z = grp["x"], grp["y"], grp["z"]
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
         signals = {
-            "speed":       grp["gps_speed_kph"],
-            "x_accel":     x,
-            "y_accel":     y,
-            "z_accel":     z,
-            "accel_mag":   accel_mag,
-            "rpm":         grp["rpm"],
+            "speed": grp["gps_speed_kph"],
+            "x_accel": x,
+            "y_accel": y,
+            "z_accel": z,
+            "accel_mag": accel_mag,
+            "rpm": grp["rpm"],
             "engine_load": grp["engine_load"],
-            "throttle":    grp["throttle_pos"],
-            "kmpl":        grp["kmpl"].replace(0, np.nan),
+            "throttle": grp["throttle_pos"],
+            "kmpl": grp["kmpl"].replace(0, np.nan),
         }
         for sig_name, sig in signals.items():
             qs = sig.quantile(_QUANTILE_LEVELS).values
@@ -192,6 +198,7 @@ def build_pca_space(telem, lc_train):
 # Figure 1 – Pipeline overview
 # ---------------------------------------------------------------------------
 
+
 def fig_pipeline_overview():
     steps = [
         "1  Telematics Signals\n(speed, accel, RPM, …)",
@@ -217,19 +224,32 @@ def fig_pipeline_overview():
     for i, (title, y) in enumerate(zip(steps, y_positions)):
         color = palette[i % len(palette)]
         rect = mpatches.FancyBboxPatch(
-            (cx - box_width / 2, y - box_height / 2), box_width, box_height,
-            boxstyle="round,pad=0.1", linewidth=1.4,
-            edgecolor="#888888", facecolor=color,
+            (cx - box_width / 2, y - box_height / 2),
+            box_width,
+            box_height,
+            boxstyle="round,pad=0.1",
+            linewidth=1.4,
+            edgecolor="#888888",
+            facecolor=color,
         )
         ax.add_patch(rect)
-        ax.text(cx, y, title, ha="center", va="center",
-                fontsize=11, fontweight="bold", multialignment="center")
+        ax.text(
+            cx,
+            y,
+            title,
+            ha="center",
+            va="center",
+            fontsize=11,
+            fontweight="bold",
+            multialignment="center",
+        )
 
         # Arrow down to next step
         if i < n_steps - 1:
             y_next = y_positions[i + 1]
             ax.annotate(
-                "", xy=(cx, y_next + box_height / 2),
+                "",
+                xy=(cx, y_next + box_height / 2),
                 xytext=(cx, y - box_height / 2),
                 arrowprops=dict(arrowstyle="->", color="#555555", lw=1.5),
             )
@@ -246,23 +266,42 @@ def fig_pipeline_overview():
 # Figure 2 – PCA explained variance
 # ---------------------------------------------------------------------------
 
+
 def fig_pca_explained_variance(pca):
     cumvar = np.cumsum(pca.explained_variance_ratio_)
     n_full = len(cumvar)
 
     fig, ax = plt.subplots(figsize=FIGSIZE)
-    ax.plot(range(1, n_full + 1), cumvar * 100,
-            marker="o", markersize=4, linewidth=1.8,
-            color=sns.color_palette("pastel")[0])
+    ax.plot(
+        range(1, n_full + 1),
+        cumvar * 100,
+        marker="o",
+        markersize=4,
+        linewidth=1.8,
+        color=sns.color_palette("pastel")[0],
+    )
     ax.axhline(95, color="#aaaaaa", linestyle="--", linewidth=1, label="95% threshold")
-    ax.axhline(98.6, color="#888888", linestyle=":", linewidth=1, label="98.6% (30 components)")
-    ax.axvline(30, color=sns.color_palette("pastel")[1], linestyle="--",
-               linewidth=1.5, label=f"Chosen: 30 components")
-    ax.fill_between(range(1, n_full + 1), cumvar * 100, alpha=0.15,
-                    color=sns.color_palette("pastel")[0])
+    ax.axhline(
+        98.6, color="#888888", linestyle=":", linewidth=1, label="98.6% (30 components)"
+    )
+    ax.axvline(
+        30,
+        color=sns.color_palette("pastel")[1],
+        linestyle="--",
+        linewidth=1.5,
+        label="Chosen: 30 components",
+    )
+    ax.fill_between(
+        range(1, n_full + 1),
+        cumvar * 100,
+        alpha=0.15,
+        color=sns.color_palette("pastel")[0],
+    )
     ax.set_xlabel("Number of PCA Components", fontsize=11)
     ax.set_ylabel("Cumulative Explained Variance (%)", fontsize=11)
-    ax.set_title("PCA – Cumulative Explained Variance of Quantile Features", fontsize=12)
+    ax.set_title(
+        "PCA – Cumulative Explained Variance of Quantile Features", fontsize=12
+    )
     ax.legend(fontsize=9)
     ax.set_xlim(1, n_full)
     ax.set_ylim(0, 101)
@@ -277,6 +316,7 @@ def fig_pca_explained_variance(pca):
 # ---------------------------------------------------------------------------
 # Figure 3 – Policies in PCA space
 # ---------------------------------------------------------------------------
+
 
 def fig_pca_scatter(features_df, X_pca, lc_train):
     # Map PolicyID → tier from lc_train
@@ -293,14 +333,20 @@ def fig_pca_scatter(features_df, X_pca, lc_train):
         mask = tiers == tier
         color = TIER_COLORS.get(tier, "#cccccc")
         ax.scatter(
-            X_pca[mask, 0], X_pca[mask, 1],
-            c=[color], label=f"Tier {tier}",
-            s=60, edgecolors="white", linewidths=0.5,
+            X_pca[mask, 0],
+            X_pca[mask, 1],
+            c=[color],
+            label=f"Tier {tier}",
+            s=60,
+            edgecolors="white",
+            linewidths=0.5,
         )
 
     ax.set_xlabel("Principal Component 1", fontsize=11)
     ax.set_ylabel("Principal Component 2", fontsize=11)
-    ax.set_title("Policies in PCA Space (PC1 vs PC2) Coloured by Risk Tier", fontsize=12)
+    ax.set_title(
+        "Policies in PCA Space (PC1 vs PC2) Coloured by Risk Tier", fontsize=12
+    )
     ax.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
 
     fig.tight_layout()
@@ -314,6 +360,7 @@ def fig_pca_scatter(features_df, X_pca, lc_train):
 # Figure 4 – Model selection deviance comparison
 # ---------------------------------------------------------------------------
 
+
 def fig_model_selection(features_df, X_pca, lc_train):
     baseline_dev = _fit_glm(lc_train, _BASE_FORMULA).deviance
 
@@ -321,19 +368,27 @@ def fig_model_selection(features_df, X_pca, lc_train):
     for n_clusters in [4, 5, 6]:
         for model_name, clf in [
             ("KMeans", KMeans(n_clusters=n_clusters, random_state=42, n_init=10)),
-            ("GMM", GaussianMixture(
-                n_components=n_clusters, random_state=42, n_init=5,
-                reg_covar=_GMM_REG_COVAR)),
+            (
+                "GMM",
+                GaussianMixture(
+                    n_components=n_clusters,
+                    random_state=42,
+                    n_init=5,
+                    reg_covar=_GMM_REG_COVAR,
+                ),
+            ),
         ]:
             labels = clf.fit_predict(X_pca)
             proxy_map = _order_by_claim_mean(labels, features_df, lc_train)
-            policy_tier = dict(zip(features_df["PolicyID"],
-                                   [proxy_map[l] for l in labels]))
+            policy_tier = dict(
+                zip(features_df["PolicyID"], [proxy_map[l] for l in labels])
+            )
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
             try:
-                dev = _fit_glm(df, _FULL_FORMULA,
-                               extra_cats=["driver_risk_tier"]).deviance
+                dev = _fit_glm(
+                    df, _FULL_FORMULA, extra_cats=["driver_risk_tier"]
+                ).deviance
             except (np.linalg.LinAlgError, ValueError):
                 dev = float("nan")
             model_deviances.append((f"{model_name}\nk={n_clusters}", dev))
@@ -353,17 +408,22 @@ def fig_model_selection(features_df, X_pca, lc_train):
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
         global_tiers = (
-            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
-            .astype(int) + 1
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(
+                int
+            )
+            + 1
         )
         oof_tiers = np.zeros(n_tr, dtype=int)
         skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
         for train_idx, val_idx in skf.split(X_train, global_tiers):
             fold_tier_labels = (
                 pd.qcut(
-                    claims_train[train_idx], q=n_tiers,
-                    labels=False, duplicates="drop",
-                ).astype(int) + 1
+                    claims_train[train_idx],
+                    q=n_tiers,
+                    labels=False,
+                    duplicates="drop",
+                ).astype(int)
+                + 1
             )
             clf_cv = GradientBoostingClassifier(n_estimators=100, random_state=42)
             clf_cv.fit(X_train[train_idx], fold_tier_labels)
@@ -372,8 +432,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         df = lc_train.copy()
         df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
         try:
-            dev = _fit_glm(df, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            dev = _fit_glm(df, _FULL_FORMULA, extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
         model_deviances.append((f"GBClassifier\nk={n_tiers}", dev))
@@ -393,14 +452,15 @@ def fig_model_selection(features_df, X_pca, lc_train):
         oof_preds = oof_sum / oof_count
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(
+                    int
+                )
+                + 1
             )
             policy_tier = dict(zip(policy_ids_train, oof_tiers))
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
-            dev = _fit_glm(df, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            dev = _fit_glm(df, _FULL_FORMULA, extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
         model_deviances.append((f"Ridge\nk={n_tiers}", dev))
@@ -425,14 +485,15 @@ def fig_model_selection(features_df, X_pca, lc_train):
         oof_preds = oof_sum / oof_count
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(
+                    int
+                )
+                + 1
             )
             policy_tier = dict(zip(policy_ids_train, oof_tiers))
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
-            dev = _fit_glm(df, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            dev = _fit_glm(df, _FULL_FORMULA, extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
         model_deviances.append((f"GMM→Ridge\nk={n_tiers}", dev))
@@ -443,8 +504,10 @@ def fig_model_selection(features_df, X_pca, lc_train):
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
         global_tiers_ord = (
-            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
-            .astype(int) + 1
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(
+                int
+            )
+            + 1
         )
         categories = list(range(1, n_tiers + 1))
         oof_tiers = np.zeros(n_tr, dtype=int)
@@ -452,9 +515,12 @@ def fig_model_selection(features_df, X_pca, lc_train):
         for train_idx, val_idx in skf_ord.split(X_train, global_tiers_ord):
             fold_tier_labels = (
                 pd.qcut(
-                    claims_train[train_idx], q=n_tiers,
-                    labels=False, duplicates="drop",
-                ).astype(int) + 1
+                    claims_train[train_idx],
+                    q=n_tiers,
+                    labels=False,
+                    duplicates="drop",
+                ).astype(int)
+                + 1
             )
             y_tr = pd.Series(
                 pd.Categorical(fold_tier_labels, categories=categories, ordered=True)
@@ -470,8 +536,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         df = lc_train.copy()
         df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
         try:
-            dev = _fit_glm(df, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            dev = _fit_glm(df, _FULL_FORMULA, extra_cats=["driver_risk_tier"]).deviance
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
         model_deviances.append((f"Ordinal\nk={n_tiers}", dev))
@@ -481,13 +546,13 @@ def fig_model_selection(features_df, X_pca, lc_train):
 
     # Colour groups for readability
     group_colors = (
-        ["#aec6e8"]                   # Baseline
-        + ["#ffb347"] * 3             # KMeans k=4,5,6
-        + ["#90ee90"] * 3             # GMM k=4,5,6
-        + ["#c0c0c0"] * 3             # GBClassifier k=4,5,6
-        + ["#c9b8d8"] * 3             # Ridge k=4,5,6
-        + ["#80cbc4"] * 3             # SemiSup k=4,5,6
-        + ["#ffaacc"] * 3             # OrdinalClassifier k=4,5,6
+        ["#aec6e8"]  # Baseline
+        + ["#ffb347"] * 3  # KMeans k=4,5,6
+        + ["#90ee90"] * 3  # GMM k=4,5,6
+        + ["#c0c0c0"] * 3  # GBClassifier k=4,5,6
+        + ["#c9b8d8"] * 3  # Ridge k=4,5,6
+        + ["#80cbc4"] * 3  # SemiSup k=4,5,6
+        + ["#ffaacc"] * 3  # OrdinalClassifier k=4,5,6
     )
     valid_deviances = [d for d in deviances if not np.isnan(d)]
     if not valid_deviances:
@@ -500,14 +565,24 @@ def fig_model_selection(features_df, X_pca, lc_train):
 
     fig, ax = plt.subplots(figsize=(18, 6))
     bars = ax.bar(labels_x, deviances, color=colors, edgecolor="#888888", width=0.6)
-    ax.axhline(baseline_dev, color="#cc4444", linestyle="--", linewidth=1.2,
-               label=f"Baseline ({baseline_dev:.2f})")
+    ax.axhline(
+        baseline_dev,
+        color="#cc4444",
+        linestyle="--",
+        linewidth=1.2,
+        label=f"Baseline ({baseline_dev:.2f})",
+    )
 
     for bar, dev in zip(bars, deviances):
         if not np.isnan(dev):
-            ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + 0.05,
-                    f"{dev:.2f}", ha="center", va="bottom", fontsize=7)
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.05,
+                f"{dev:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
     ax.set_title("Model Selection – GLM Deviance by Configuration", fontsize=13)
@@ -531,7 +606,10 @@ def fig_model_selection(features_df, X_pca, lc_train):
     ax.text(
         bars[best_idx].get_x() + bars[best_idx].get_width() / 2,
         bars[best_idx].get_height() + 0.45,
-        "★ Winner", ha="center", fontsize=8.5, color="#226622",
+        "★ Winner",
+        ha="center",
+        fontsize=8.5,
+        color="#226622",
     )
 
     fig.tight_layout()
@@ -546,10 +624,10 @@ def fig_model_selection(features_df, X_pca, lc_train):
 # Figure 5 – Risk tier distribution
 # ---------------------------------------------------------------------------
 
+
 def fig_tier_distribution(lc_train):
-    policy_tiers = (
-        lc_train[["PolicyID", "driver_risk_tier"]]
-        .drop_duplicates("PolicyID")
+    policy_tiers = lc_train[["PolicyID", "driver_risk_tier"]].drop_duplicates(
+        "PolicyID"
     )
     counts = policy_tiers["driver_risk_tier"].astype(str).value_counts().sort_index()
 
@@ -561,9 +639,14 @@ def fig_tier_distribution(lc_train):
         edgecolor="#888888",
     )
     for bar, val in zip(bars, counts.values):
-        ax.text(bar.get_x() + bar.get_width() / 2,
-                bar.get_height() + 0.3,
-                str(val), ha="center", va="bottom", fontsize=10)
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 0.3,
+            str(val),
+            ha="center",
+            va="bottom",
+            fontsize=10,
+        )
 
     ax.set_xlabel("Driver Risk Tier", fontsize=11)
     ax.set_ylabel("Number of Policies", fontsize=11)
@@ -581,13 +664,15 @@ def fig_tier_distribution(lc_train):
 # Figure 6 – Claim amount by risk tier
 # ---------------------------------------------------------------------------
 
+
 def fig_claim_by_tier(lc_train):
     df = lc_train.copy()
     df["driver_risk_tier"] = df["driver_risk_tier"].astype(str)
     tiers = sorted(df["driver_risk_tier"].unique())
 
-    data_by_tier = [df[df["driver_risk_tier"] == t]["claim_amount"].values
-                    for t in tiers]
+    data_by_tier = [
+        df[df["driver_risk_tier"] == t]["claim_amount"].values for t in tiers
+    ]
 
     fig, ax = plt.subplots(figsize=FIGSIZE)
     bp = ax.boxplot(
@@ -603,8 +688,15 @@ def fig_claim_by_tier(lc_train):
 
     # Overlay mean markers
     means = [np.mean(d) for d in data_by_tier]
-    ax.plot(range(1, len(tiers) + 1), means, "D", color="#cc4444",
-            markersize=6, label="Mean", zorder=5)
+    ax.plot(
+        range(1, len(tiers) + 1),
+        means,
+        "D",
+        color="#cc4444",
+        markersize=6,
+        label="Mean",
+        zorder=5,
+    )
 
     ax.set_xticklabels([f"Tier {t}" for t in tiers])
     ax.set_xlabel("Driver Risk Tier", fontsize=11)
@@ -623,6 +715,7 @@ def fig_claim_by_tier(lc_train):
 # Figure 7 – GLM coefficient forest plot (risk tier dummies)
 # ---------------------------------------------------------------------------
 
+
 def fig_glm_coefficients(lc_train):
     result = _fit_glm(lc_train, _FULL_FORMULA, extra_cats=["driver_risk_tier"])
     summary_df = result.summary2().tables[1]
@@ -635,22 +728,31 @@ def fig_glm_coefficients(lc_train):
     ci_high = tier_rows["0.975]"]
     pvals = tier_rows["P>|z|"]
 
-    labels = [idx.replace("driver_risk_tier[T.", "Tier ").rstrip("]")
-              for idx in tier_rows.index]
+    labels = [
+        idx.replace("driver_risk_tier[T.", "Tier ").rstrip("]")
+        for idx in tier_rows.index
+    ]
     y_pos = range(len(labels))
 
     fig, ax = plt.subplots(figsize=FIGSIZE)
     ax.axvline(0, color="#888888", linewidth=1, linestyle="--")
 
     for i, (label, coef, lo, hi, pv) in enumerate(
-            zip(labels, coefs, ci_low, ci_high, pvals)):
+        zip(labels, coefs, ci_low, ci_high, pvals)
+    ):
         color = sns.color_palette("pastel")[i % 6]
         sig_marker = "●" if pv < 0.05 else "○"
         ax.plot([lo, hi], [i, i], linewidth=2, color=color)
-        ax.plot(coef, i, "o", markersize=8, color=color,
-                markeredgecolor="#555555", markeredgewidth=0.8)
-        ax.text(hi + 0.01, i, f"{sig_marker} p={pv:.3f}",
-                va="center", fontsize=9)
+        ax.plot(
+            coef,
+            i,
+            "o",
+            markersize=8,
+            color=color,
+            markeredgecolor="#555555",
+            markeredgewidth=0.8,
+        )
+        ax.text(hi + 0.01, i, f"{sig_marker} p={pv:.3f}", va="center", fontsize=9)
 
     ax.set_yticks(list(y_pos))
     ax.set_yticklabels(labels, fontsize=10)
@@ -669,6 +771,7 @@ def fig_glm_coefficients(lc_train):
 # Figure 8 – Baseline vs final deviance
 # ---------------------------------------------------------------------------
 
+
 def fig_deviance_improvement(baseline_dev, final_dev):
     labels = ["Baseline\n(no risk tier)", "New Model\n(with risk tier)"]
     deviances = [baseline_dev, final_dev]
@@ -680,21 +783,30 @@ def fig_deviance_improvement(baseline_dev, final_dev):
     fig, ax = plt.subplots(figsize=(7, 5))
     bars = ax.bar(labels, deviances, color=colors, edgecolor="#888888", width=0.4)
     for bar, dev in zip(bars, deviances):
-        ax.text(bar.get_x() + bar.get_width() / 2,
-                bar.get_height() + 0.05,
-                f"{dev:.3f}", ha="center", va="bottom", fontsize=11,
-                fontweight="bold")
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height() + 0.05,
+            f"{dev:.3f}",
+            ha="center",
+            va="bottom",
+            fontsize=11,
+            fontweight="bold",
+        )
 
     ax.annotate(
         f"−{improvement:.1f}% deviance",
         xy=(1, final_dev + 0.3),
         xytext=(0.55, (baseline_dev + final_dev) / 2 + 0.3),
         arrowprops=dict(arrowstyle="->", color="#226622", lw=1.5),
-        fontsize=11, color="#226622", fontweight="bold",
+        fontsize=11,
+        color="#226622",
+        fontweight="bold",
     )
 
     ax.set_ylabel("Gamma-GLM Deviance (lower = better)", fontsize=11)
-    ax.set_title("Model Performance Improvement\nfrom Adding Driver Risk Tier", fontsize=12)
+    ax.set_title(
+        "Model Performance Improvement\nfrom Adding Driver Risk Tier", fontsize=12
+    )
     ax.set_ylim(bottom=min(deviances) - 1.5)
 
     fig.tight_layout()
@@ -707,6 +819,7 @@ def fig_deviance_improvement(baseline_dev, final_dev):
 # ---------------------------------------------------------------------------
 # Figure 9 – Predicted vs actual (baseline vs new model)
 # ---------------------------------------------------------------------------
+
 
 def fig_predicted_vs_actual(lc_train):
     result_base = _fit_glm(lc_train, _BASE_FORMULA)
@@ -727,13 +840,18 @@ def fig_predicted_vs_actual(lc_train):
         ["Baseline Model (no risk tier)", "New Model (with risk tier)"],
         [palette[0], palette[2]],
     ):
-        ax.scatter(actual, pred, alpha=0.45, s=18, color=color,
-                   edgecolors="none")
+        ax.scatter(actual, pred, alpha=0.45, s=18, color=color, edgecolors="none")
         ax.plot(lim, lim, "--", color="#888888", linewidth=1.2, label="Perfect fit")
         # Correlation
         corr = np.corrcoef(actual, pred)[0, 1]
-        ax.text(0.05, 0.92, f"r = {corr:.3f}", transform=ax.transAxes,
-                fontsize=10, color="#333333")
+        ax.text(
+            0.05,
+            0.92,
+            f"r = {corr:.3f}",
+            transform=ax.transAxes,
+            fontsize=10,
+            color="#333333",
+        )
         ax.set_xlim(lim)
         ax.set_ylim(lim)
         ax.set_xlabel("Actual Claim Amount (€)", fontsize=10)
@@ -745,7 +863,8 @@ def fig_predicted_vs_actual(lc_train):
         "Predicted vs. Actual Claim Amounts – In-Sample (Training Set)\n"
         "Note: r values reflect in-sample fit; out-of-sample deviance is "
         "reported via cross-validation in Figure 04.",
-        fontsize=11, fontweight="bold",
+        fontsize=11,
+        fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "09_predicted_vs_actual.png")
@@ -757,6 +876,7 @@ def fig_predicted_vs_actual(lc_train):
 # ---------------------------------------------------------------------------
 # Helper: per-policy signal summaries joined with risk tier
 # ---------------------------------------------------------------------------
+
 
 def build_per_policy_signals(telem, lc_train):
     """Return a per-policy DataFrame with median signal values and risk tier.
@@ -781,23 +901,22 @@ def build_per_policy_signals(telem, lc_train):
         accel_x, accel_y, accel_z = grp["x"], grp["y"], grp["z"]
         accel_mag = np.sqrt(accel_x**2 + accel_y**2 + accel_z**2)
         kmpl = grp["kmpl"].replace(0, np.nan)
-        records.append({
-            "PolicyID":        policy_id,
-            "speed_median":    grp["gps_speed_kph"].median(),
-            "accel_mag_median": accel_mag.median(),
-            "z_accel_p95":     accel_z.quantile(0.95),
-            "rpm_median":      grp["rpm"].median(),
-            "engine_load_median": grp["engine_load"].median(),
-            "throttle_median": grp["throttle_pos"].median(),
-            "kmpl_median":     kmpl.median(),
-        })
+        records.append(
+            {
+                "PolicyID": policy_id,
+                "speed_median": grp["gps_speed_kph"].median(),
+                "accel_mag_median": accel_mag.median(),
+                "z_accel_p95": accel_z.quantile(0.95),
+                "rpm_median": grp["rpm"].median(),
+                "engine_load_median": grp["engine_load"].median(),
+                "throttle_median": grp["throttle_pos"].median(),
+                "kmpl_median": kmpl.median(),
+            }
+        )
     sig_df = pd.DataFrame(records)
 
     # Join tier from lc_train (one tier per policy)
-    tier_map = (
-        lc_train[["PolicyID", "driver_risk_tier"]]
-        .drop_duplicates("PolicyID")
-    )
+    tier_map = lc_train[["PolicyID", "driver_risk_tier"]].drop_duplicates("PolicyID")
     sig_df = sig_df.merge(tier_map, on="PolicyID", how="left")
     sig_df["driver_risk_tier"] = sig_df["driver_risk_tier"].astype(str)
     return sig_df
@@ -808,13 +927,13 @@ def build_per_policy_signals(telem, lc_train):
 # ---------------------------------------------------------------------------
 
 _SIGNAL_LABELS = {
-    "speed_median":        "Median\nSpeed",
-    "accel_mag_median":    "Median\nAccel Mag",
-    "z_accel_p95":         "Harsh Accel\n(z p95)",
-    "rpm_median":          "Median\nRPM",
-    "engine_load_median":  "Engine\nLoad",
-    "throttle_median":     "Throttle\nPosition",
-    "kmpl_median":         "Fuel\nEfficiency",
+    "speed_median": "Median\nSpeed",
+    "accel_mag_median": "Median\nAccel Mag",
+    "z_accel_p95": "Harsh Accel\n(z p95)",
+    "rpm_median": "Median\nRPM",
+    "engine_load_median": "Engine\nLoad",
+    "throttle_median": "Throttle\nPosition",
+    "kmpl_median": "Fuel\nEfficiency",
 }
 
 
@@ -833,7 +952,7 @@ def fig_tier_driving_profiles_radar(sig_df):
 
     n_vars = len(signal_cols)
     angles = np.linspace(0, 2 * np.pi, n_vars, endpoint=False).tolist()
-    angles += angles[:1]   # close the polygon
+    angles += angles[:1]  # close the polygon
 
     fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(polar=True))
 
@@ -843,8 +962,14 @@ def fig_tier_driving_profiles_radar(sig_df):
         values = normed.loc[tier, signal_cols].tolist()
         values += values[:1]
         color = TIER_COLORS.get(tier, "#cccccc")
-        ax.plot(angles, values, linewidth=2, linestyle="solid",
-                label=f"Tier {tier}", color=color)
+        ax.plot(
+            angles,
+            values,
+            linewidth=2,
+            linestyle="solid",
+            label=f"Tier {tier}",
+            color=color,
+        )
         ax.fill(angles, values, alpha=0.12, color=color)
 
     ax.set_theta_offset(np.pi / 2)
@@ -861,11 +986,16 @@ def fig_tier_driving_profiles_radar(sig_df):
 
     ax.set_title(
         "Driving Profile by Risk Tier",
-        fontsize=13, fontweight="bold", pad=20,
+        fontsize=13,
+        fontweight="bold",
+        pad=20,
     )
     ax.legend(
-        loc="upper right", bbox_to_anchor=(1.35, 1.15),
-        fontsize=9, title="Risk Tier", title_fontsize=9,
+        loc="upper right",
+        bbox_to_anchor=(1.35, 1.15),
+        fontsize=9,
+        title="Risk Tier",
+        title_fontsize=9,
     )
 
     fig.tight_layout()
@@ -879,13 +1009,14 @@ def fig_tier_driving_profiles_radar(sig_df):
 # Figure 11 – Per-signal distributions by tier
 # ---------------------------------------------------------------------------
 
+
 def fig_tier_signal_distributions(sig_df):
     """2×4 grid of box plots showing each key signal's distribution by tier."""
     signal_cols = list(_SIGNAL_LABELS.keys())
     tiers = sorted(sig_df["driver_risk_tier"].dropna().unique())
     n_signals = len(signal_cols)
     n_cols = 4
-    n_rows = (n_signals + n_cols - 1) // n_cols   # ceiling division
+    n_rows = (n_signals + n_cols - 1) // n_cols  # ceiling division
 
     fig, axes = plt.subplots(n_rows, n_cols, figsize=(14, 6))
     axes_flat = axes.flatten()
@@ -918,7 +1049,8 @@ def fig_tier_signal_distributions(sig_df):
 
     fig.suptitle(
         "Key Telematics Signal Distributions by Driver Risk Tier",
-        fontsize=12, fontweight="bold",
+        fontsize=12,
+        fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "11_tier_signal_distributions.png")
@@ -931,6 +1063,7 @@ def fig_tier_signal_distributions(sig_df):
 # Figure 12 – Quantile encoding illustration
 # ---------------------------------------------------------------------------
 
+
 def fig_quantile_encoding(telem):
     """Illustrate how a raw telematics signal is encoded as quantile features.
 
@@ -941,7 +1074,9 @@ def fig_quantile_encoding(telem):
     """
     # Pick a representative policy (first alphabetically for reproducibility)
     sample_policy = sorted(telem["PolicyID"].unique())[0]
-    speeds = telem.loc[telem["PolicyID"] == sample_policy, "gps_speed_kph"].dropna().values
+    speeds = (
+        telem.loc[telem["PolicyID"] == sample_policy, "gps_speed_kph"].dropna().values
+    )
 
     levels = np.linspace(0, 1, 21)
     qs = np.quantile(speeds, levels)
@@ -953,8 +1088,17 @@ def fig_quantile_encoding(telem):
     # Left panel – KDE + quantile tick marks
     ax_kde = axes[0]
     from matplotlib.ticker import AutoMinorLocator
-    ax_kde.hist(speeds, bins=40, density=True, color=palette[0],
-                edgecolor="white", linewidth=0.4, alpha=0.8, label="Speed distribution")
+
+    ax_kde.hist(
+        speeds,
+        bins=40,
+        density=True,
+        color=palette[0],
+        edgecolor="white",
+        linewidth=0.4,
+        alpha=0.8,
+        label="Speed distribution",
+    )
     for i, (lvl, q) in enumerate(zip(levels, qs)):
         color = "#cc4444" if lvl in (0.0, 0.5, 1.0) else "#888888"
         lw = 1.6 if lvl in (0.0, 0.5, 1.0) else 0.8
@@ -962,11 +1106,22 @@ def fig_quantile_encoding(telem):
     # Annotate a few key levels
     y_max = ax_kde.get_ylim()[1]
     y_offset = y_max * 0.02 if y_max > 0 else 0.01
-    for lvl_label, lvl in [("Q0\n(min)", 0.0), ("Q50\n(median)", 0.5), ("Q100\n(max)", 1.0)]:
+    for lvl_label, lvl in [
+        ("Q0\n(min)", 0.0),
+        ("Q50\n(median)", 0.5),
+        ("Q100\n(max)", 1.0),
+    ]:
         q = np.quantile(speeds, lvl)
-        ax_kde.text(q, y_offset,
-                    lvl_label, ha="center", va="bottom", fontsize=8, color="#cc4444",
-                    fontweight="bold")
+        ax_kde.text(
+            q,
+            y_offset,
+            lvl_label,
+            ha="center",
+            va="bottom",
+            fontsize=8,
+            color="#cc4444",
+            fontweight="bold",
+        )
     ax_kde.set_xlabel("GPS Speed (km/h)", fontsize=11)
     ax_kde.set_ylabel("Density", fontsize=11)
     ax_kde.set_title("Speed Distribution with Quantile Points", fontsize=11)
@@ -975,10 +1130,7 @@ def fig_quantile_encoding(telem):
 
     # Right panel – the 21 quantile values as a feature vector
     ax_feat = axes[1]
-    bar_colors = [
-        "#cc4444" if lvl in (0.0, 0.5, 1.0) else palette[1]
-        for lvl in levels
-    ]
+    bar_colors = ["#cc4444" if lvl in (0.0, 0.5, 1.0) else palette[1] for lvl in levels]
     x_labels = [f"{int(round(l * 100))}%" for l in levels]
     bars = ax_feat.bar(x_labels, qs, color=bar_colors, edgecolor="#888888", width=0.7)
     ax_feat.set_xlabel("Quantile Point", fontsize=11)
@@ -989,9 +1141,15 @@ def fig_quantile_encoding(telem):
     # Annotate bar heights for key percentiles
     for bar, lvl, q in zip(bars, levels, qs):
         if lvl in (0.0, 0.5, 1.0):
-            ax_feat.text(bar.get_x() + bar.get_width() / 2,
-                         bar.get_height() + 0.5, f"{q:.1f}",
-                         ha="center", va="bottom", fontsize=7.5, color="#cc4444")
+            ax_feat.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.5,
+                f"{q:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.5,
+                color="#cc4444",
+            )
 
     # Legend for key quantile highlights
     red_patch = mpatches.Patch(color="#cc4444", label="Min / Median / Max")
@@ -1000,7 +1158,8 @@ def fig_quantile_encoding(telem):
 
     fig.suptitle(
         "Quantile-Point Feature Encoding of a Telematics Signal",
-        fontsize=13, fontweight="bold",
+        fontsize=13,
+        fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "12_quantile_encoding.png")
@@ -1012,6 +1171,7 @@ def fig_quantile_encoding(telem):
 # ---------------------------------------------------------------------------
 # Figure 13 – Quantile level selection (justify 20 intervals / 21 points)
 # ---------------------------------------------------------------------------
+
 
 def fig_quantile_level_selection(telem, lc_train):
     """Show Gamma-GLM deviance as a function of the quantile-grid resolution.
@@ -1035,14 +1195,14 @@ def fig_quantile_level_selection(telem, lc_train):
     # n_intervals = number of equal-width steps across [0, 1]
     # n_points    = n_intervals + 1  (fence-post count; one feature per point)
     candidates = [
-        (4,  5),    # step 25 %
-        (5,  6),    # step 20 %
-        (10, 11),   # step 10 %
-        (15, 16),   # step  ~6.7 %
-        (20, 21),   # step  5 %  ← chosen
-        (25, 26),   # step  4 %
-        (33, 34),   # step  ~3 %
-        (50, 51),   # step  2 %
+        (4, 5),  # step 25 %
+        (5, 6),  # step 20 %
+        (10, 11),  # step 10 %
+        (15, 16),  # step  ~6.7 %
+        (20, 21),  # step  5 %  ← chosen
+        (25, 26),  # step  4 %
+        (33, 34),  # step  ~3 %
+        (50, 51),  # step  2 %
     ]
 
     deviances = []
@@ -1057,15 +1217,15 @@ def fig_quantile_level_selection(telem, lc_train):
             x, y, z = grp["x"], grp["y"], grp["z"]
             accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
-                "speed":       grp["gps_speed_kph"],
-                "x_accel":     x,
-                "y_accel":     y,
-                "z_accel":     z,
-                "accel_mag":   accel_mag,
-                "rpm":         grp["rpm"],
+                "speed": grp["gps_speed_kph"],
+                "x_accel": x,
+                "y_accel": y,
+                "z_accel": z,
+                "accel_mag": accel_mag,
+                "rpm": grp["rpm"],
                 "engine_load": grp["engine_load"],
-                "throttle":    grp["throttle_pos"],
-                "kmpl":        grp["kmpl"].replace(0, np.nan),
+                "throttle": grp["throttle_pos"],
+                "kmpl": grp["kmpl"].replace(0, np.nan),
             }
             for sig_name, sig in signals.items():
                 qs = sig.quantile(q_levels).values
@@ -1102,23 +1262,22 @@ def fig_quantile_level_selection(telem, lc_train):
 
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop").astype(int) + 1
             )
             policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
             df_oof = lc_train.copy()
-            df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
-            dev = _fit_glm(df_oof, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            df_oof["driver_risk_tier"] = (
+                df_oof["PolicyID"].map(policy_oof_map).astype(str)
+            )
+            dev = _fit_glm(
+                df_oof, _FULL_FORMULA, extra_cats=["driver_risk_tier"]
+            ).deviance
         except Exception:
             dev = float("nan")
 
         deviances.append(dev)
 
-    labels = [
-        f"{n_int} intervals"
-        for n_int, n_pt in candidates
-    ]
+    labels = [f"{n_int} intervals" for n_int, n_pt in candidates]
 
     # Auto-detect winner (lowest valid OOF deviance)
     valid_deviances = [(i, d) for i, d in enumerate(deviances) if not np.isnan(d)]
@@ -1136,15 +1295,24 @@ def fig_quantile_level_selection(telem, lc_train):
 
     for bar, dev in zip(bars, deviances):
         if not np.isnan(dev):
-            ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + 0.03,
-                    f"{dev:.2f}", ha="center", va="bottom", fontsize=8)
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.03,
+                f"{dev:.2f}",
+                ha="center",
+                va="bottom",
+                fontsize=8,
+            )
 
     # Annotate the winner
     ax.text(
         bars[winner_idx].get_x() + bars[winner_idx].get_width() / 2,
         bars[winner_idx].get_height() + 0.25,
-        "★ Best", ha="center", fontsize=9, color="#226622", fontweight="bold",
+        "★ Best",
+        ha="center",
+        fontsize=9,
+        color="#226622",
+        fontweight="bold",
     )
 
     winner_n_pts = candidates[winner_idx][1]
@@ -1157,7 +1325,9 @@ def fig_quantile_level_selection(telem, lc_train):
 
     ax.set_xlabel("Quantile-Grid Resolution", fontsize=11)
     ax.set_ylabel("Gamma-GLM Deviance – OOF (lower = better)", fontsize=11)
-    ax.set_title("Quantile-Interval Selection – OOF Deviance vs. Grid Resolution", fontsize=13)
+    ax.set_title(
+        "Quantile-Interval Selection – OOF Deviance vs. Grid Resolution", fontsize=13
+    )
     valid = [d for d in deviances if not np.isnan(d)]
     if valid:
         ax.set_ylim(bottom=min(valid) - 0.5)
@@ -1172,6 +1342,7 @@ def fig_quantile_level_selection(telem, lc_train):
 # ---------------------------------------------------------------------------
 # Figure 14 – Imputation strategy comparison
 # ---------------------------------------------------------------------------
+
 
 def fig_imputation_comparison(telem, lc_train):
     """Compare median and KNN imputation via cross-validated Gamma-GLM deviance.
@@ -1193,15 +1364,15 @@ def fig_imputation_comparison(telem, lc_train):
             x, y, z = grp["x"], grp["y"], grp["z"]
             accel_mag = np.sqrt(x**2 + y**2 + z**2)
             signals = {
-                "speed":       grp["gps_speed_kph"],
-                "x_accel":     x,
-                "y_accel":     y,
-                "z_accel":     z,
-                "accel_mag":   accel_mag,
-                "rpm":         grp["rpm"],
+                "speed": grp["gps_speed_kph"],
+                "x_accel": x,
+                "y_accel": y,
+                "z_accel": z,
+                "accel_mag": accel_mag,
+                "rpm": grp["rpm"],
                 "engine_load": grp["engine_load"],
-                "throttle":    grp["throttle_pos"],
-                "kmpl":        grp["kmpl"].replace(0, np.nan),
+                "throttle": grp["throttle_pos"],
+                "kmpl": grp["kmpl"].replace(0, np.nan),
             }
             for sig_name, sig in signals.items():
                 qs = sig.quantile(_QUANTILE_LEVELS).values
@@ -1249,47 +1420,61 @@ def fig_imputation_comparison(telem, lc_train):
 
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=6, labels=False, duplicates="drop").astype(int) + 1
             )
             policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
             df_oof = lc_train.copy()
-            df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
-            dev = _fit_glm(df_oof, _FULL_FORMULA,
-                           extra_cats=["driver_risk_tier"]).deviance
+            df_oof["driver_risk_tier"] = (
+                df_oof["PolicyID"].map(policy_oof_map).astype(str)
+            )
+            dev = _fit_glm(
+                df_oof, _FULL_FORMULA, extra_cats=["driver_risk_tier"]
+            ).deviance
         except Exception:
             dev = float("nan")
         deviances[strategy] = dev
 
     valid_deviances = {k: v for k, v in deviances.items() if not np.isnan(v)}
     if not valid_deviances:
-        raise RuntimeError("All imputation strategies produced invalid deviance values.")
+        raise RuntimeError(
+            "All imputation strategies produced invalid deviance values."
+        )
     winner = min(valid_deviances, key=valid_deviances.get)
 
     palette = sns.color_palette("pastel")
     bar_labels = ["Median\nImputation", "KNN\nImputation\n(k=5)"]
     bar_deviances = [deviances["median"], deviances["knn"]]
     colors = [
-        sns.color_palette("Set2")[2] if s == winner else palette[0]
-        for s in strategies
+        sns.color_palette("Set2")[2] if s == winner else palette[0] for s in strategies
     ]
 
     fig, ax = plt.subplots(figsize=(7, 5))
-    bars = ax.bar(bar_labels, bar_deviances, color=colors, edgecolor="#888888", width=0.4)
+    bars = ax.bar(
+        bar_labels, bar_deviances, color=colors, edgecolor="#888888", width=0.4
+    )
 
     for bar, dev in zip(bars, bar_deviances):
         if not np.isnan(dev):
-            ax.text(bar.get_x() + bar.get_width() / 2,
-                    bar.get_height() + 0.02,
-                    f"{dev:.4f}", ha="center", va="bottom", fontsize=11,
-                    fontweight="bold")
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + 0.02,
+                f"{dev:.4f}",
+                ha="center",
+                va="bottom",
+                fontsize=11,
+                fontweight="bold",
+            )
 
     # Annotate winner
     winner_idx = list(strategies).index(winner)
     ax.text(
         bars[winner_idx].get_x() + bars[winner_idx].get_width() / 2,
         bars[winner_idx].get_height() + 0.18,
-        "★ Winner", ha="center", fontsize=10, color="#226622", fontweight="bold",
+        "★ Winner",
+        ha="center",
+        fontsize=10,
+        color="#226622",
+        fontweight="bold",
     )
 
     winner_patch = mpatches.Patch(color=sns.color_palette("Set2")[2], label="Winner")
@@ -1347,8 +1532,12 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     bin_edges[-1] = np.inf
     tiers = np.clip(
         pd.Series(pd.cut(train_preds, bins=bin_edges, labels=False))
-        .fillna(0).astype(int).values + 1,
-        1, n_tiers,
+        .fillna(0)
+        .astype(int)
+        .values
+        + 1,
+        1,
+        n_tiers,
     )
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
@@ -1362,15 +1551,17 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     for t in range(1, n_tiers + 1):
         mask = sorted_tiers == t
         ax_left.scatter(
-            np.where(mask)[0], sorted_preds[mask],
+            np.where(mask)[0],
+            sorted_preds[mask],
             c=[TIER_COLORS.get(str(t), "#cccccc")],
-            label=f"Tier {t}", s=55, zorder=3,
+            label=f"Tier {t}",
+            s=55,
+            zorder=3,
         )
 
     # Draw bin boundary lines (skip ±inf)
     for edge in bin_edges[1:-1]:
-        ax_left.axhline(edge, color="#555555", linewidth=1.2,
-                        linestyle="--", alpha=0.6)
+        ax_left.axhline(edge, color="#555555", linewidth=1.2, linestyle="--", alpha=0.6)
 
     ax_left.set_xlabel("Policy rank (sorted by Ridge score)", fontsize=11)
     ax_left.set_ylabel("Ridge Predicted Claim Amount", fontsize=11)
@@ -1390,16 +1581,21 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
         ax_right.text(
             bar.get_x() + bar.get_width() / 2,
             bar.get_height() + 0.1,
-            str(count), ha="center", va="bottom", fontsize=10,
+            str(count),
+            ha="center",
+            va="bottom",
+            fontsize=10,
         )
     ax_right.set_xlabel("Risk Tier", fontsize=11)
     ax_right.set_ylabel("Number of Policies", fontsize=11)
-    ax_right.set_title("Step 2 – Quantile Bins → 6 Tiers", fontsize=12,
-                        fontweight="bold")
+    ax_right.set_title(
+        "Step 2 – Quantile Bins → 6 Tiers", fontsize=12, fontweight="bold"
+    )
 
     fig.suptitle(
         "Ridge Regression → Discrete Risk Tier Assignment",
-        fontsize=14, fontweight="bold",
+        fontsize=14,
+        fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "15_ridge_tier_assignment.png")
@@ -1411,6 +1607,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 # ---------------------------------------------------------------------------
 # Figure 16 – LC GLM held-out performance by tier assignment method
 # ---------------------------------------------------------------------------
+
 
 def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     """Compare LC GLM held-out performance for different tier assignment methods.
@@ -1449,8 +1646,14 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
             formula = _FULL_FORMULA
             extra_cats = ["driver_risk_tier"]
         try:
-            strat = df_fit["driver_risk_tier"].astype(str) if "driver_risk_tier" in df_fit.columns else None
-            tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42, stratify=strat)
+            strat = (
+                df_fit["driver_risk_tier"].astype(str)
+                if "driver_risk_tier" in df_fit.columns
+                else None
+            )
+            tr_df, te_df = train_test_split(
+                df_fit, test_size=0.20, random_state=42, stratify=strat
+            )
         except Exception:
             tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42)
         try:
@@ -1474,81 +1677,115 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     # Baseline (no tier)
     d, m = _held_out(None)
     method_names.append("Baseline\n(no tier)")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # GMM k=5
-    gmm5 = GaussianMixture(n_components=5, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR)
+    gmm5 = GaussianMixture(
+        n_components=5, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
+    )
     labels = gmm5.fit_predict(X_pca)
     pm = _order_by_claim_mean(labels, features_df, lc_train)
     df = lc_train.copy()
-    df["driver_risk_tier"] = df["PolicyID"].map(
-        dict(zip(features_df["PolicyID"], [pm[l] for l in labels]))
-    ).astype(str)
+    df["driver_risk_tier"] = (
+        df["PolicyID"]
+        .map(dict(zip(features_df["PolicyID"], [pm[l] for l in labels])))
+        .astype(str)
+    )
     d, m = _held_out(df)
     method_names.append("GMM\nk=5")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # KMeans k=5
     km5 = KMeans(n_clusters=5, random_state=42, n_init=10)
     labels = km5.fit_predict(X_pca)
     pm = _order_by_claim_mean(labels, features_df, lc_train)
     df = lc_train.copy()
-    df["driver_risk_tier"] = df["PolicyID"].map(
-        dict(zip(features_df["PolicyID"], [pm[l] for l in labels]))
-    ).astype(str)
+    df["driver_risk_tier"] = (
+        df["PolicyID"]
+        .map(dict(zip(features_df["PolicyID"], [pm[l] for l in labels])))
+        .astype(str)
+    )
     d, m = _held_out(df)
     method_names.append("KMeans\nk=5")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # GBClassifier k=4 (StratifiedKFold OOF) – fold-level tier labels
     n_tiers = 4
-    global_tiers_gb = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    global_tiers_gb = (
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int)
+        + 1
+    )
     oof_tiers = np.zeros(n_tr, dtype=int)
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     for tri, vli in skf.split(X_tr, global_tiers_gb):
         fold_tier_labels = (
-            pd.qcut(claims_train[tri], q=n_tiers, labels=False, duplicates="drop").astype(int) + 1
+            pd.qcut(
+                claims_train[tri], q=n_tiers, labels=False, duplicates="drop"
+            ).astype(int)
+            + 1
         )
         clf = GradientBoostingClassifier(n_estimators=100, random_state=42)
         clf.fit(X_tr[tri], fold_tier_labels)
         oof_tiers[vli] = clf.predict(X_tr[vli])
     df = lc_train.copy()
-    df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    df["driver_risk_tier"] = (
+        df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    )
     d, m = _held_out(df)
     method_names.append("GBClassifier\nk=4")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # Ridge k=6 (RepeatedKFold OOF)
     n_tiers = 6
     rkf = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
-    oof_sum = np.zeros(n_tr); oof_count = np.zeros(n_tr)
+    oof_sum = np.zeros(n_tr)
+    oof_count = np.zeros(n_tr)
     for tri, vli in rkf.split(X_tr):
         reg = Ridge(alpha=1.0)
         reg.fit(X_tr[tri], np.log(claims_train[tri]))
-        oof_sum[vli] += reg.predict(X_tr[vli]); oof_count[vli] += 1
+        oof_sum[vli] += reg.predict(X_tr[vli])
+        oof_count[vli] += 1
     oof_preds = oof_sum / oof_count
     try:
-        oof_tiers = (pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+        oof_tiers = (
+            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(int)
+            + 1
+        )
         df = lc_train.copy()
-        df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+        df["driver_risk_tier"] = (
+            df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+        )
         d, m = _held_out(df)
     except Exception:
         d, m = float("nan"), float("nan")
     method_names.append("Ridge\nk=6")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # OrdinalClassifier k=6 (statsmodels OrderedModel, StratifiedKFold OOF)
     # Tier labels are re-derived per fold from training-fold claims only.
     n_tiers = 6
     categories = list(range(1, n_tiers + 1))
-    global_tiers_ord = (pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int) + 1)
+    global_tiers_ord = (
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int)
+        + 1
+    )
     oof_tiers = np.zeros(n_tr, dtype=int)
     skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     for tri, vli in skf_ord.split(X_tr, global_tiers_ord):
         fold_tier_labels = (
-            pd.qcut(claims_train[tri], q=n_tiers, labels=False, duplicates="drop").astype(int) + 1
+            pd.qcut(
+                claims_train[tri], q=n_tiers, labels=False, duplicates="drop"
+            ).astype(int)
+            + 1
         )
-        y_tr = pd.Series(pd.Categorical(fold_tier_labels, categories=categories, ordered=True))
+        y_tr = pd.Series(
+            pd.Categorical(fold_tier_labels, categories=categories, ordered=True)
+        )
         ord_cv = OrderedModel(y_tr, X_tr[tri], distr="logit")
         try:
             ord_res = ord_cv.fit(method="bfgs", disp=False, maxiter=200)
@@ -1557,10 +1794,13 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
         except Exception:
             oof_tiers[vli] = global_tiers_ord[vli]
     df = lc_train.copy()
-    df["driver_risk_tier"] = df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    df["driver_risk_tier"] = (
+        df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
+    )
     d, m = _held_out(df)
     method_names.append("Ordinal\nk=6")
-    method_devs.append(d); method_maes.append(m)
+    method_devs.append(d)
+    method_maes.append(m)
 
     # ---- Plot ----
     palette = sns.color_palette("pastel")
@@ -1585,26 +1825,43 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
     for ax, values, ylabel, title in [
-        (axes[0], method_devs,
-         "Held-out Gamma Deviance (lower = better)",
-         "Held-out GLM Deviance by Tier Method"),
-        (axes[1], method_maes,
-         "Held-out MAE — € (lower = better)",
-         "Held-out GLM MAE by Tier Method"),
+        (
+            axes[0],
+            method_devs,
+            "Held-out Gamma Deviance (lower = better)",
+            "Held-out GLM Deviance by Tier Method",
+        ),
+        (
+            axes[1],
+            method_maes,
+            "Held-out MAE — € (lower = better)",
+            "Held-out GLM MAE by Tier Method",
+        ),
     ]:
         colors, best_val = _bar_colors(values)
-        bars = ax.bar(method_names, values, color=colors, edgecolor="#888888", width=0.6)
+        bars = ax.bar(
+            method_names, values, color=colors, edgecolor="#888888", width=0.6
+        )
         for bar, val in zip(bars, values):
             if not np.isnan(val):
-                ax.text(bar.get_x() + bar.get_width() / 2,
-                        bar.get_height() * 1.01,
-                        f"{val:.2f}", ha="center", va="bottom", fontsize=8,
-                        fontweight="bold")
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    bar.get_height() * 1.01,
+                    f"{val:.2f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8,
+                    fontweight="bold",
+                )
         best_idx = values.index(best_val) if best_val is not None else 0
         ax.text(
             bars[best_idx].get_x() + bars[best_idx].get_width() / 2,
             bars[best_idx].get_height() * 1.08,
-            "★ Best", ha="center", fontsize=9, color="#226622", fontweight="bold",
+            "★ Best",
+            ha="center",
+            fontsize=9,
+            color="#226622",
+            fontweight="bold",
         )
         ax.set_ylabel(ylabel, fontsize=10)
         ax.set_title(title, fontsize=11, fontweight="bold")
@@ -1622,7 +1879,8 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     fig.suptitle(
         "LC GLM Held-out Performance (80-20 Split) by Tier Assignment Method\n"
         "Lower deviance and MAE indicate better out-of-sample GLM generalization",
-        fontsize=12, fontweight="bold",
+        fontsize=12,
+        fontweight="bold",
     )
     fig.tight_layout()
     path = os.path.join(REPORT_DIR, "16_glm_held_out_comparison.png")

@@ -106,19 +106,19 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
-from statsmodels.miscmodels.ordinal_model import OrderedModel
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
+from sklearn.impute import KNNImputer
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.impute import KNNImputer
 from sklearn.model_selection import (
     RepeatedKFold,
     StratifiedKFold,
     train_test_split,
 )
 from sklearn.preprocessing import StandardScaler
+from statsmodels.miscmodels.ordinal_model import OrderedModel
 
 from src.data.loaders import load_telematics, load_test, load_train
 
@@ -188,9 +188,7 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
     return result.deviance
 
 
-def _glm_test_deviance(
-    df: pd.DataFrame, extra_cats: list[str] | None = None
-) -> float:
+def _glm_test_deviance(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
     """Fit Gamma-GLM on a training split and return test-set Gamma deviance.
 
     This is the main model-selection objective.  The three-part evaluation
@@ -271,12 +269,12 @@ def _glm_test_deviance(
 
     # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
     return float(
-        2.0 * np.sum(
+        2.0
+        * np.sum(
             np.log(test_preds[valid] / test_actuals[valid])
             + (test_actuals[valid] - test_preds[valid]) / test_preds[valid]
         )
     )
-
 
 
 def engineer_features(
@@ -338,15 +336,15 @@ def engineer_features(
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
 
         signals = {
-            "speed":       grp["gps_speed_kph"],
-            "x_accel":     x,
-            "y_accel":     y,
-            "z_accel":     z,
-            "accel_mag":   accel_mag,
-            "rpm":         grp["rpm"],
+            "speed": grp["gps_speed_kph"],
+            "x_accel": x,
+            "y_accel": y,
+            "z_accel": z,
+            "accel_mag": accel_mag,
+            "rpm": grp["rpm"],
             "engine_load": grp["engine_load"],
-            "throttle":    grp["throttle_pos"],
-            "kmpl":        grp["kmpl"].replace(0, np.nan),
+            "throttle": grp["throttle_pos"],
+            "kmpl": grp["kmpl"].replace(0, np.nan),
         }
 
         for sig_name, sig in signals.items():
@@ -441,8 +439,10 @@ def compare_imputation(
         n_tiers = 6
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(
+                    int
+                )
+                + 1
             )
         except ValueError:
             results[strategy] = float("inf")
@@ -459,7 +459,9 @@ def compare_imputation(
 
     valid = {k: v for k, v in results.items() if v < float("inf")}
     if not valid:
-        raise RuntimeError("All imputation strategies produced invalid (inf) deviance values.")
+        raise RuntimeError(
+            "All imputation strategies produced invalid (inf) deviance values."
+        )
     winner = min(valid, key=valid.get)
     results["winner"] = winner
     return results
@@ -468,6 +470,7 @@ def compare_imputation(
 # ---------------------------------------------------------------------------
 # Cluster ordering optimisation via GLM objective
 # ---------------------------------------------------------------------------
+
 
 def _deviance_for_ordering(
     perm: tuple,
@@ -478,8 +481,7 @@ def _deviance_for_ordering(
     """Evaluate GLM test-set deviance for a given cluster-to-tier permutation."""
     label_to_tier = {orig: tier + 1 for tier, orig in enumerate(perm)}
     policy_tier = {
-        pid: label_to_tier[lab]
-        for pid, lab in zip(features_df["PolicyID"], raw_labels)
+        pid: label_to_tier[lab] for pid, lab in zip(features_df["PolicyID"], raw_labels)
     }
     df = lc_train.copy()
     df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
@@ -527,9 +529,11 @@ def _order_by_claim_mean(
     cluster_means = df.groupby("cluster")["claim_amount"].mean().sort_values()
     return {cluster: tier + 1 for tier, cluster in enumerate(cluster_means.index)}
 
+
 # ---------------------------------------------------------------------------
 # Ordinal regression via interpretable learners (Ridge / ElasticNet)
 # ---------------------------------------------------------------------------
+
 
 def _run_regressor(
     features_df: pd.DataFrame,
@@ -601,8 +605,10 @@ def _run_regressor(
         # Quantile-bin averaged OOF predictions into ordered tiers
         try:
             oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-                .astype(int) + 1
+                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(
+                    int
+                )
+                + 1
             )
         except ValueError:
             continue  # not enough distinct values to form n_tiers bins
@@ -630,7 +636,9 @@ def _run_regressor(
                 bin_edges[-1] = np.inf
                 final_tiers_arr = (
                     pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-                    .fillna(0).astype(int) + 1
+                    .fillna(0)
+                    .astype(int)
+                    + 1
                 )
                 best_final_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
             except ValueError:
@@ -645,6 +653,7 @@ def _run_regressor(
 # ---------------------------------------------------------------------------
 # Semi-supervised: GMM soft probabilities + supervised learner
 # ---------------------------------------------------------------------------
+
 
 def _run_semisupervised(
     features_df: pd.DataFrame,
@@ -701,8 +710,8 @@ def _run_semisupervised(
         n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
     )
     gmm.fit(X_train_all)
-    gmm_probs_all = gmm.predict_proba(X)           # (n_all_policies, n_tiers)
-    gmm_probs_train = gmm_probs_all[train_mask]    # (n_train, n_tiers)
+    gmm_probs_all = gmm.predict_proba(X)  # (n_all_policies, n_tiers)
+    gmm_probs_train = gmm_probs_all[train_mask]  # (n_train, n_tiers)
 
     X_aug_all = np.hstack([X, gmm_probs_all])
     X_aug_train = np.hstack([X_train_all, gmm_probs_train])
@@ -723,8 +732,8 @@ def _run_semisupervised(
 
     try:
         oof_tiers = (
-            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop")
-            .astype(int) + 1
+            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(int)
+            + 1
         )
         policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
         df_oof = lc_train.copy()
@@ -745,7 +754,9 @@ def _run_semisupervised(
         bin_edges[-1] = np.inf
         final_tiers_arr = (
             pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-            .fillna(0).astype(int) + 1
+            .fillna(0)
+            .astype(int)
+            + 1
         )
         raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
         # Re-order tier labels so that tier 1 has the lowest observed mean
@@ -762,6 +773,7 @@ def _run_semisupervised(
 # ---------------------------------------------------------------------------
 # Ordinal classifier via statsmodels OrderedModel
 # ---------------------------------------------------------------------------
+
 
 def _run_ordinal_classifier(
     features_df: pd.DataFrame,
@@ -821,8 +833,8 @@ def _run_ordinal_classifier(
     # CV fold, tier boundaries are re-derived from the fold's training data only,
     # so validation-fold claim amounts do not contaminate the label construction.
     global_tier_labels = (
-        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
-        .astype(int) + 1
+        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int)
+        + 1
     )
     categories = list(range(1, n_tiers + 1))
 
@@ -837,14 +849,15 @@ def _run_ordinal_classifier(
         # Re-bin using only the fold's training split claims
         fold_tier_labels = (
             pd.qcut(
-                claims_train[train_idx], q=n_tiers,
-                labels=False, duplicates="drop",
-            ).astype(int) + 1
+                claims_train[train_idx],
+                q=n_tiers,
+                labels=False,
+                duplicates="drop",
+            ).astype(int)
+            + 1
         )
         y_tr = pd.Series(
-            pd.Categorical(
-                fold_tier_labels, categories=categories, ordered=True
-            )
+            pd.Categorical(fold_tier_labels, categories=categories, ordered=True)
         )
         ord_model_cv = OrderedModel(y_tr, X_train_all[train_idx], distr="logit")
         try:
@@ -852,7 +865,9 @@ def _run_ordinal_classifier(
             proba_cv = ord_result_cv.predict(X_train_all[val_idx])
             oof_tiers[val_idx] = proba_cv.argmax(axis=1) + 1
         except Exception:
-            oof_tiers[val_idx] = global_tier_labels[val_idx]  # fallback if optimisation fails
+            oof_tiers[val_idx] = global_tier_labels[
+                val_idx
+            ]  # fallback if optimisation fails
 
     # GLM deviance on OOF predictions (the score used for model selection)
     policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
@@ -884,9 +899,7 @@ def _run_ordinal_classifier(
     # Re-label tiers so tier 1 corresponds to the lowest observed mean claim
     # amount in the training set and tier n_tiers to the highest.
     tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
-    final_tiers = np.clip(
-        np.array([tier_map.get(t, t) for t in raw_tiers]), 1, n_tiers
-    )
+    final_tiers = np.clip(np.array([tier_map.get(t, t) for t in raw_tiers]), 1, n_tiers)
     return final_tiers, cv_deviance
 
 
@@ -912,7 +925,8 @@ def run_classification():
 
     print(f"\nEngineering per-policy features (impute='{winner_impute}')...")
     features_df = engineer_features(
-        telem, impute=winner_impute,
+        telem,
+        impute=winner_impute,
         train_policy_ids=lc_train["PolicyID"].unique(),
     )
     feature_cols = [c for c in features_df.columns if c != "PolicyID"]
@@ -952,7 +966,9 @@ def run_classification():
             (
                 "GMM",
                 GaussianMixture(
-                    n_components=n_clusters, random_state=42, n_init=5,
+                    n_components=n_clusters,
+                    random_state=42,
+                    n_init=5,
                     reg_covar=GMM_REG_COVAR,
                 ),
             ),
@@ -1061,15 +1077,20 @@ def run_classification():
         claims_train = claim_by_policy.loc[policy_ids_train].values
         n_tiers = best["k"]
         tier_labels = (
-            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop")
-            .astype(int) + 1
+            pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(
+                int
+            )
+            + 1
         )
 
-        (X_tr, X_val, y_tr, y_val, c_tr, _c_val, _pids_tr, pids_val) = (
-            train_test_split(
-                X_train_all, tier_labels, claims_train, policy_ids_train,
-                test_size=0.2, random_state=42, stratify=tier_labels,
-            )
+        (X_tr, X_val, y_tr, y_val, c_tr, _c_val, _pids_tr, pids_val) = train_test_split(
+            X_train_all,
+            tier_labels,
+            claims_train,
+            policy_ids_train,
+            test_size=0.2,
+            random_state=42,
+            stratify=tier_labels,
         )
 
         if best["model"] == "Ridge Regressor":
@@ -1078,13 +1099,19 @@ def run_classification():
             tr_preds = reg_split.predict(X_tr)
             val_pred = reg_split.predict(X_val)
             try:
-                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                _, bin_edges = pd.qcut(
+                    tr_preds, q=n_tiers, retbins=True, duplicates="drop"
+                )
                 bin_edges[0] = -np.inf
                 bin_edges[-1] = np.inf
                 val_tiers = np.clip(
                     pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
-                    .fillna(0).astype(int).values + 1,
-                    1, n_tiers,
+                    .fillna(0)
+                    .astype(int)
+                    .values
+                    + 1,
+                    1,
+                    n_tiers,
                 )
             except ValueError:
                 val_tiers = y_val  # fallback
@@ -1101,13 +1128,19 @@ def run_classification():
             tr_preds = reg_split.predict(X_tr_aug)
             val_pred = reg_split.predict(X_val_aug)
             try:
-                _, bin_edges = pd.qcut(tr_preds, q=n_tiers, retbins=True, duplicates="drop")
+                _, bin_edges = pd.qcut(
+                    tr_preds, q=n_tiers, retbins=True, duplicates="drop"
+                )
                 bin_edges[0] = -np.inf
                 bin_edges[-1] = np.inf
                 val_tiers = np.clip(
                     pd.Series(pd.cut(val_pred, bins=bin_edges, labels=False))
-                    .fillna(0).astype(int).values + 1,
-                    1, n_tiers,
+                    .fillna(0)
+                    .astype(int)
+                    .values
+                    + 1,
+                    1,
+                    n_tiers,
                 )
             except ValueError:
                 val_tiers = y_val  # fallback
@@ -1152,16 +1185,12 @@ def run_classification():
     # ------------------------------------------------------------------
     # Persist results
     # ------------------------------------------------------------------
-    lc_train["driver_risk_tier"] = (
-        lc_train["PolicyID"].map(policy_tier_map).astype(str)
-    )
+    lc_train["driver_risk_tier"] = lc_train["PolicyID"].map(policy_tier_map).astype(str)
     lc_train.to_csv(f"{DATA_DIR}/LC_train.csv", index=False)
     print("\ndriver_risk_tier distribution in LC_train.csv:")
     print(lc_train["driver_risk_tier"].value_counts().sort_index())
 
-    lc_test["driver_risk_tier"] = (
-        lc_test["PolicyID"].map(policy_tier_map).astype(str)
-    )
+    lc_test["driver_risk_tier"] = lc_test["PolicyID"].map(policy_tier_map).astype(str)
     lc_test.to_csv(f"{DATA_DIR}/LC_test.csv", index=False)
     print("\ndriver_risk_tier distribution in LC_test.csv:")
     print(lc_test["driver_risk_tier"].value_counts().sort_index())

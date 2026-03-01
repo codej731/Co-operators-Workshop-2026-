@@ -111,9 +111,8 @@ _CATEGORICAL_COLS = [
 # Step 1 – Feature engineering
 # ---------------------------------------------------------------------------
 
-def _engineer_features(
-    telem: pd.DataFrame, train_policy_ids=None
-) -> pd.DataFrame:
+
+def _engineer_features(telem: pd.DataFrame, train_policy_ids=None) -> pd.DataFrame:
     """Return a per-policy feature matrix using full empirical distributions.
 
     For each telematics signal, the complete distribution is captured via an
@@ -140,15 +139,15 @@ def _engineer_features(
         accel_mag = np.sqrt(x**2 + y**2 + z**2)
 
         signals = {
-            "speed":       grp["gps_speed_kph"],
-            "x_accel":     x,
-            "y_accel":     y,
-            "z_accel":     z,
-            "accel_mag":   accel_mag,
-            "rpm":         grp["rpm"],
+            "speed": grp["gps_speed_kph"],
+            "x_accel": x,
+            "y_accel": y,
+            "z_accel": z,
+            "accel_mag": accel_mag,
+            "rpm": grp["rpm"],
             "engine_load": grp["engine_load"],
-            "throttle":    grp["throttle_pos"],
-            "kmpl":        grp["kmpl"].replace(0, np.nan),
+            "throttle": grp["throttle_pos"],
+            "kmpl": grp["kmpl"].replace(0, np.nan),
         }
 
         for sig_name, sig in signals.items():
@@ -178,6 +177,7 @@ def _engineer_features(
 # ---------------------------------------------------------------------------
 # Step 2 – PCA
 # ---------------------------------------------------------------------------
+
 
 def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
     """Standardise and project features onto the first _PCA_N_COMPONENTS PCs.
@@ -221,6 +221,7 @@ def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
 # ---------------------------------------------------------------------------
 # Step 3 – Ridge regression tier assignment
 # ---------------------------------------------------------------------------
+
 
 def _assign_tiers_ridge(
     features_df: pd.DataFrame,
@@ -284,14 +285,19 @@ def _assign_tiers_ridge(
     bin_edges[-1] = np.inf
     return np.clip(
         pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-        .fillna(0).astype(int).values + 1,
-        1, n_tiers,
+        .fillna(0)
+        .astype(int)
+        .values
+        + 1,
+        1,
+        n_tiers,
     )
 
 
 # ---------------------------------------------------------------------------
 # Step 4 – Gamma-GLM fit and prediction
 # ---------------------------------------------------------------------------
+
 
 def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     """Fit Gamma-GLM on training data and produce test-set predictions.
@@ -389,8 +395,10 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
     tier_rows = summary_df[summary_df.index.str.startswith("driver_risk_tier")]
     tier_coefs = tier_rows["Coef."].sort_index()
     if len(tier_coefs) > 1:
-        if not all(tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
-                   for i in range(len(tier_coefs) - 1)):
+        if not all(
+            tier_coefs.iloc[i] <= tier_coefs.iloc[i + 1]
+            for i in range(len(tier_coefs) - 1)
+        ):
             print(
                 "\n⚠  WARNING: driver_risk_tier GLM coefficients are NOT "
                 "monotonically non-decreasing.  This means at least one "
@@ -420,6 +428,7 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
 # ---------------------------------------------------------------------------
 # Main training pipeline
 # ---------------------------------------------------------------------------
+
 
 def main():
     print(f"Training pipeline: {CHOSEN_MODEL} k={CHOSEN_K}\n")
@@ -456,9 +465,7 @@ def main():
     print(f"\nAssigning risk tiers ({CHOSEN_MODEL}, k={CHOSEN_K})...")
 
     if CHOSEN_MODEL == "Ridge":
-        final_tiers = _assign_tiers_ridge(
-            features_df, X, lc_train, CHOSEN_K
-        )
+        final_tiers = _assign_tiers_ridge(features_df, X, lc_train, CHOSEN_K)
     else:
         raise ValueError(
             f"Unknown CHOSEN_MODEL '{CHOSEN_MODEL}'.  "
@@ -471,16 +478,12 @@ def main():
     # ------------------------------------------------------------------
     # Persist tier assignments to LC CSVs
     # ------------------------------------------------------------------
-    lc_train["driver_risk_tier"] = (
-        lc_train["PolicyID"].map(policy_tier_map).astype(str)
-    )
+    lc_train["driver_risk_tier"] = lc_train["PolicyID"].map(policy_tier_map).astype(str)
     lc_train.to_csv(f"{DATA_DIR}/LC_train.csv", index=False)
     print("\ndriver_risk_tier distribution in LC_train.csv:")
     print(lc_train["driver_risk_tier"].value_counts().sort_index())
 
-    lc_test["driver_risk_tier"] = (
-        lc_test["PolicyID"].map(policy_tier_map).astype(str)
-    )
+    lc_test["driver_risk_tier"] = lc_test["PolicyID"].map(policy_tier_map).astype(str)
     lc_test.to_csv(f"{DATA_DIR}/LC_test.csv", index=False)
     print("\ndriver_risk_tier distribution in LC_test.csv:")
     print(lc_test["driver_risk_tier"].value_counts().sort_index())
