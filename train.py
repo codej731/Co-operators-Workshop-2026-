@@ -217,13 +217,14 @@ def _assign_tiers_ridge(
     predictions only; the same boundaries are then applied to all policies
     (train + test) to assign driver_risk_tier.
 
-    After the initial quantile assignment the tier labels are re-mapped so that
-    tier 1 always corresponds to the lowest observed mean claim amount in the
-    training set and tier n_tiers to the highest (ordered by observed means,
-    not just Ridge predictions).  This ensures that the Gamma-GLM tier
-    coefficients are monotonically non-decreasing by construction.
+    Because the regression target is log(claim_amount), quantile bins of the
+    predictions are already ordered by expected risk: tier 1 always has the
+    lowest predicted log-claim and tier n_tiers the highest.  No post-hoc
+    reordering by observed means is applied; doing so with only ~17 policies
+    per tier would introduce small-sample noise and break the consistency
+    between the OOF cross-validation score and the final tier assignments.
 
-    Tiers are 1-based (1 = lowest observed mean claim, n_tiers = highest).
+    Tiers are 1-based (1 = lowest predicted risk, n_tiers = highest).
 
     Parameters
     ----------
@@ -253,39 +254,19 @@ def _assign_tiers_ridge(
     reg.fit(X_train, np.log(claims_train))
     all_preds = reg.predict(X)
 
-    # Derive tier boundaries from training predictions only
+    # Derive tier boundaries from training predictions only.
+    # Ridge quantile bins are already ordered by predicted log-claim
+    # (tier 1 = lowest, tier n_tiers = highest) – no further reordering needed.
     _, bin_edges = pd.qcut(
         all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
     )
     bin_edges[0] = -np.inf
     bin_edges[-1] = np.inf
-    raw_tiers = np.clip(
+    return np.clip(
         pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
         .fillna(0).astype(int).values + 1,
         1, n_tiers,
     )
-
-    # ------------------------------------------------------------------
-    # Post-process: re-label tiers by observed mean claim amount so that
-    # tier 1 always has the lowest mean and tier n_tiers the highest.
-    # Ridge predictions are a proxy for observed claims; the two orderings
-    # can diverge slightly (especially with only ~17 policies per tier).
-    # Re-labelling by observed means ensures the GLM tier coefficients are
-    # monotonically non-decreasing, which is required for actuarial coherence.
-    # ------------------------------------------------------------------
-    policy_initial_tier = dict(zip(features_df["PolicyID"].values, raw_tiers))
-    train_df = lc_train.copy()
-    train_df["_raw_tier"] = train_df["PolicyID"].map(policy_initial_tier)
-    tier_mean_claims = (
-        train_df.groupby("_raw_tier")["claim_amount"].mean().sort_values()
-    )
-    # Build mapping: raw tier label → new 1-based tier ordered by mean claim
-    old_to_new = {
-        raw_tier: new_label
-        for new_label, raw_tier in enumerate(tier_mean_claims.index, 1)
-    }
-    final_tiers = np.array([old_to_new.get(t, t) for t in raw_tiers])
-    return np.clip(final_tiers, 1, n_tiers)
 
 
 # ---------------------------------------------------------------------------

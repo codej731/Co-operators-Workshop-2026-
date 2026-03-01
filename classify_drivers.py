@@ -575,16 +575,10 @@ def _run_regressor(
             )
             bin_edges[0] = -np.inf
             bin_edges[-1] = np.inf
-            raw_tiers = np.clip(
+            best_final_tiers = np.clip(
                 pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
                 .fillna(0).astype(int).values + 1,
                 1, n_tiers,
-            )
-            # Re-order tier labels so that tier 1 has the lowest observed mean
-            # claim amount in the training set and tier n_tiers the highest.
-            old_to_new = _order_by_claim_mean(raw_tiers, features_df, lc_train)
-            best_final_tiers = np.clip(
-                np.array([old_to_new.get(t, t) for t in raw_tiers]), 1, n_tiers
             )
         except ValueError:
             pass
