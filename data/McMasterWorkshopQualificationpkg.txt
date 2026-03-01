@@ -1,0 +1,52 @@
+McMaster Workshop
+Student Guidebook
+
+
+
+2026 Case Competition
+Round 1 – Qualification Round
+
+
+
+
+
+McMaster x Co-operators
+ 
+🚗 What Is Telematics
+Telematics is like a smart system in a vehicle that tells you what’s going on with it and where it is. It uses GPS (like Google Maps) and the internet to send information about the car—like its location, speed, fuel use, and if anything’s wrong with the engine—to a computer or phone app. The insurance company can then use this information to better understand the driving behaviors and habits of their clients. Clients can use this information to understand their own driving habits.  
+🧰 Why It’s Useful
+Telematics gives customers more control over their insurance by tracking how, when, and where they drive. Safer driving can lead to lower premiums, personalized feedback, and rewards. It also helps in faster claims processing and can even improve road safety by encouraging better habits. For many, it’s a smarter, fairer way to pay for car insurance.
+Additionally, telematics helps insurers distinguish the driving habits and behaviors of their various customers. Insurers who can distinguish the driving habits of their riskiest customers are better able to segment different risk profile drivers and charge different rates based on their riskiness. 
+  Considerations
+Telematics provides lots of data to an insurer, but how should a company use all the data to make decisions?  What characteristics make a driver riskier? How are the risky characteristics related to premium? These are common problems for insurance companies and will be the basis for this years case competition. 
+You will use the data provided to separate drivers into different risk levels based on their characteristics. You will determine which characteristics are useful in determining the future expected claim amounts of a driver. 
+Task
+Your goal is to use telematics driving behavior data to create a single driver behavior classification variable that improves the predictive performance of a provided loss cost model on unseen data.
+You will not predict loss costs directly from telematics.
+Instead, you will derive a behavior classification from telematics only, then show that this classification adds value when included in a loss cost model.
+1.	Use Telematics.csv to build one categorical classification variable based on driver behavior. You can freely choose how many levels to have in your variable, but maximum is 6.  
+•	Hint: Think about what variables may be useful in assessing how risky a driver is; what variables reveal driving patters (e.g. Aggressive, harsh, passive, consistent)
+2.	After classifying each PolicyID using the variable you made, append those classifications to LC_train.csv & update the Loss Cost model provided below to add your classification variable as an additional categorical factor.  
+•	Note: Do NOT change anything in the model formula other than adding your classification variable
+3.	After you have your final classification variable & modified model, make predictions on the unseen data: LC_test.csv
+4.	Briefly explain your process in under 200 words of how you built and classified your risks. 
+5.	Submit your predictions by March 1st 2026 through email to mcmaster_workshop@cooperators.ca
+a.	Use this format: 
+PolicyID	claim_amount PREDICTION
+(test set row identifier)	(Model_Prediction)
+
+
+Loss Cost Model:
+Note that this formula is given in R language, please calibrate it to whatever programming language you want to use. 
+Loss_Cost_data$pol_pay_freq <- as.factor(Loss_Cost_data$pol_pay_freq)
+Loss_Cost_data$pol_payd     <- as.factor(Loss_Cost_data$pol_payd)
+Loss_Cost_data$pol_usage    <- as.factor(Loss_Cost_data$pol_usage)
+Loss_Cost_data$drv_sex1     <- as.factor(Loss_Cost_data$drv_sex1)
+Loss_Cost_data$vh_fuel      <- as.factor(Loss_Cost_data$vh_fuel)
+Loss_Cost_data$vh_type      <- as.factor(Loss_Cost_data$vh_type)
+
+glm_fit <- glm(
+claim_amount ~  pol_no_claims_discount + pol_duration + pol_pay_freq + pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + vh_fuel + vh_type + vh_speed + vh_value + vh_weight,
+data   = Loss_Cost_data,
+family = Gamma(link = "log")
+)
