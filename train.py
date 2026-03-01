@@ -26,7 +26,10 @@ Pipeline steps
 --------------
 1. Load raw telematics data and loss-cost CSVs.
 2. Engineer per-policy features (quantile-encoded signal distributions).
-3. Standardise features and apply PCA (30 components).
+3. Standardise telematics features and apply PCA (30 components) to the
+   driver-behaviour signals only.  LC_train/LC_test covariates are kept in
+   their original form and fed directly to the GLM without dimensionality
+   reduction, since those features are individually interpretable.
 4. Train a Ridge regressor on PCA features to predict log mean claim amount.
 5. Quantile-bin training predictions into k risk tiers; apply the same bin
    edges to all policies (train + test) to assign driver_risk_tier.
@@ -34,7 +37,7 @@ Pipeline steps
 7. Perform a stratified 90-10 train-validation split of LC_train (stratified
    by driver_risk_tier) to validate the Gamma-GLM before final training.
 8. Fit the final Gamma-GLM on the full LC_train data with driver_risk_tier
-   and all policy covariates.
+   and all policy covariates (including one-hot-encoded categoricals).
 9. Produce test-set predictions in data/LC_test_predictions.csv.
 
 Usage
@@ -90,7 +93,7 @@ _PCA_N_COMPONENTS = 30
 _BASE_FORMULA = (
     "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
-    "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
+    "drv_drv2 + vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
 
 _CATEGORICAL_COLS = [
@@ -98,6 +101,7 @@ _CATEGORICAL_COLS = [
     "pol_payd",
     "pol_usage",
     "drv_sex1",
+    "drv_drv2",
     "vh_fuel",
     "vh_type",
 ]

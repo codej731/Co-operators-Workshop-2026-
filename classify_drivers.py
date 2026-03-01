@@ -154,7 +154,7 @@ GMM_REG_COVAR = 1e-5
 _BASE_FORMULA = (
     "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
-    "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
+    "drv_drv2 + vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
 
 _CATEGORICAL_COLS = [
@@ -162,6 +162,7 @@ _CATEGORICAL_COLS = [
     "pol_payd",
     "pol_usage",
     "drv_sex1",
+    "drv_drv2",
     "vh_fuel",
     "vh_type",
 ]
