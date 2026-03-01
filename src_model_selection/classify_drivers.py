@@ -112,11 +112,8 @@ from sklearn.decomposition import PCA
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import (
-    RepeatedKFold,
-    StratifiedKFold,
-    train_test_split,
-)
+from sklearn.model_selection import (RepeatedKFold, StratifiedKFold,
+                                     train_test_split)
 from sklearn.preprocessing import StandardScaler
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 
