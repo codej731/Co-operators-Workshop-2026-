@@ -86,7 +86,7 @@ _PCA_N_COMPONENTS = 10
 _GMM_REG_COVAR = 1e-5
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -117,7 +117,6 @@ def _fit_glm(df: pd.DataFrame, formula: str, extra_cats=None):
         formula=formula,
         data=df,
         family=sm.families.Gamma(link=sm.families.links.Log()),
-        offset=np.log(df["pol_duration"]),
     ).fit(disp=False)
 
 
@@ -207,7 +206,7 @@ def build_pca_space(telem, lc_train):
 def fig_pipeline_overview():
     steps = [
         "1  Telematics Signals\n(speed, accel, RPM, …)",
-        "2  Standardisation + PCA\n(30 components)",
+        "2  Standardisation + PCA\n(10 components)",
         "3  Model Comparison\n(KMeans / GMM / Ridge / Ordinal, k ∈ {4, 5, 6})",
         "4  Best Configuration Selected",
         "5  Tier Assignments Written",
@@ -1684,7 +1683,7 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
             tr_df, te_df = train_test_split(df_fit, test_size=0.20, random_state=42)
         try:
             res = _fit_glm(tr_df, formula, extra_cats)
-            preds = res.predict(te_df, offset=np.log(te_df["pol_duration"]))
+            preds = res.predict(te_df)
             actuals = te_df["claim_amount"].values
             mae = np.mean(np.abs(actuals - preds))
             valid = (actuals > 0) & (preds > 0)

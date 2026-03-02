@@ -148,7 +148,7 @@ GMM_REG_COVAR = 1e-5
 # ---------------------------------------------------------------------------
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -178,7 +178,6 @@ def _fit_glm(df: pd.DataFrame, extra_cats: list[str] | None = None) -> float:
         formula=formula,
         data=df,
         family=sm.families.Gamma(link=sm.families.links.Log()),
-        offset=np.log(df["pol_duration"]),
     )
     result = model.fit(disp=False)
     return result.deviance
@@ -245,12 +244,11 @@ def _glm_test_deviance(df: pd.DataFrame, extra_cats: list[str] | None = None) ->
         formula=formula,
         data=df_train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
-        offset=np.log(df_train["pol_duration"]),
     )
     result = model.fit(disp=False)
 
     test_preds = np.asarray(
-        result.predict(df_test, offset=np.log(df_test["pol_duration"]))
+        result.predict(df_test)
     )
     test_actuals = df_test["claim_amount"].values
     valid = (test_actuals > 0) & (test_preds > 0)
@@ -870,7 +868,7 @@ def _run_ordinal_classifier(
     df_oof = lc_train.copy()
     df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
     try:
-        cv_deviance = _fit_glm(df_oof, extra_cats=["driver_risk_tier"])
+        cv_deviance = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
     except Exception:
         cv_deviance = float("inf")
 

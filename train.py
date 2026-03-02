@@ -97,7 +97,7 @@ _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 _PCA_N_COMPONENTS = 10
 
 _BASE_FORMULA = (
-    "claim_amount ~ pol_no_claims_discount + pol_pay_freq + "
+    "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
     "pol_payd + pol_usage + drv_sex1 + drv_age1 + drv_age_lic2 + "
     "vh_fuel + vh_type + vh_speed + vh_value + vh_weight"
 )
@@ -356,11 +356,10 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         formula=formula,
         data=glm_train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
-        offset=np.log(glm_train["pol_duration"]),
     )
     val_result = val_model.fit()
 
-    val_preds = val_result.predict(glm_val, offset=np.log(glm_val["pol_duration"]))
+    val_preds = val_result.predict(glm_val)
     val_actuals = glm_val["claim_amount"].values
     val_mae = np.mean(np.abs(val_actuals - val_preds))
     # Gamma deviance: 2 * sum(log(y_pred/y_true) + (y_true - y_pred)/y_pred)
@@ -387,7 +386,6 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         formula=formula,
         data=train,
         family=sm.families.Gamma(link=sm.families.links.Log()),
-        offset=np.log(train["pol_duration"]),
     )
     result = model.fit()
     print(result.summary())
@@ -427,9 +425,7 @@ def _fit_and_predict_glm(lc_train: pd.DataFrame, lc_test: pd.DataFrame):
         if col in test.columns:
             test[col] = test[col].astype("category")
 
-    test["predicted_claim_amount"] = result.predict(
-        test, offset=np.log(test["pol_duration"])
-    )
+    test["predicted_claim_amount"] = result.predict(test)
     return result, test
 
 
