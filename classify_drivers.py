@@ -113,8 +113,7 @@ from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import (RepeatedKFold, StratifiedKFold,
-                                     train_test_split)
+from sklearn.model_selection import RepeatedKFold, StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 
@@ -250,9 +249,7 @@ def _glm_test_deviance(df: pd.DataFrame, extra_cats: list[str] | None = None) ->
     )
     result = model.fit(disp=False)
 
-    test_preds = np.asarray(
-        result.predict(df_test)
-    )
+    test_preds = np.asarray(result.predict(df_test))
     test_actuals = df_test["claim_amount"].values
     valid = (test_actuals > 0) & (test_preds > 0)
     if not valid.any():
@@ -1276,7 +1273,7 @@ def run_classification():
         elif best["model"] == "OrdinalClassifier":
             categories_v = list(range(1, n_tiers + 1))
             y_tr_cat = pd.Series(
-                pd.Categorical(y_tr.values, categories=categories_v, ordered=True)
+                pd.Categorical(y_tr, categories=categories_v, ordered=True)
             )
             ord_model_v = OrderedModel(y_tr_cat, X_tr, distr="logit")
             try:

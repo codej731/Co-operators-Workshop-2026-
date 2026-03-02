@@ -112,8 +112,7 @@ from sklearn.decomposition import PCA
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import ElasticNet, Ridge
 from sklearn.mixture import GaussianMixture
-from sklearn.model_selection import (RepeatedKFold, StratifiedKFold,
-                                     train_test_split)
+from sklearn.model_selection import RepeatedKFold, StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
 from statsmodels.miscmodels.ordinal_model import OrderedModel
 
@@ -247,9 +246,7 @@ def _glm_test_deviance(df: pd.DataFrame, extra_cats: list[str] | None = None) ->
     )
     result = model.fit(disp=False)
 
-    test_preds = np.asarray(
-        result.predict(df_test)
-    )
+    test_preds = np.asarray(result.predict(df_test))
     test_actuals = df_test["claim_amount"].values
     valid = (test_actuals > 0) & (test_preds > 0)
     if not valid.any():

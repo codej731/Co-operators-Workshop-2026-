@@ -15,9 +15,9 @@ Usage
     python run_all.py
 """
 
-import numpy as np
 import random
 
+import numpy as np
 
 from classify_drivers import run_classification
 from fit_loss_cost import run_model
