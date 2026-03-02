@@ -168,6 +168,7 @@ Adding the driver risk tier reduces the model's Gamma-GLM deviance, confirming t
 | 13 | `13_quantile_level_selection.png` | Test-set deviance vs quantile-grid resolution (justifies 5% steps) |
 | 14 | `14_imputation_comparison.png` | Median vs KNN imputation comparison |
 | 15 | `15_ridge_tier_assignment.png` | Ridge scores sorted and binned into six risk tiers (reference comparison) |
+| 16 | `16_glm_held_out_comparison.png` | Held-out GLM deviance and MAE for each tier assignment method (80-20 split) |
 
 ---
 
@@ -233,5 +234,5 @@ The following limitations are acknowledged for transparency and should be addres
 │   ├── LC_train.csv                # Training loss-cost data (with risk tiers)
 │   ├── LC_test.csv                 # Test loss-cost data (with risk tiers)
 │   └── LC_test_predictions.csv     # Test-set predicted claim amounts
-└── report/                         # Generated PNG figures (01-15)
+└── report/                         # Generated PNG figures (01-16)
 ```
