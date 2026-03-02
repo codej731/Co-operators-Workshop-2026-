@@ -220,7 +220,7 @@ def fig_training():
     labels = [
         "Raw Telematics Data",
         "Feature Engineering\n(Quantile Vectors + PCA)",
-        "Apply Chosen Model\n(OrdinalClassifier  ·  k = 6)",
+        "Apply Chosen Model\n(GMM→Ridge Semi-Supervised  ·  k = 6)",
         "Tier Assignments Written",
         "Gamma-GLM Fit",
         "Test Predictions Saved",

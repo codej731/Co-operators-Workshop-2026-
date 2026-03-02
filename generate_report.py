@@ -30,7 +30,7 @@ Figures produced
 12_quantile_encoding.png           - illustration of quantile-level feature encoding
 13_quantile_level_selection.png    - GLM deviance vs. number of quantile levels (justifies 20)
 14_imputation_comparison.png       - median vs KNN imputation cross-validated deviance
-15_ridge_tier_assignment.png       - Ridge regression predictions → quantile bins → 6 risk tiers
+15_gmm_ridge_tier_assignment.png    - GMM→Ridge semi-supervised predictions → quantile bins → 6 risk tiers
 16_glm_held_out_comparison.png     - held-out LC GLM deviance and MAE for each tier assignment method
 """
 
@@ -206,7 +206,7 @@ def fig_pipeline_overview():
     steps = [
         "1  Telematics Signals\n(speed, accel, RPM, …)",
         "2  Standardisation + PCA\n(10 components)",
-        "3  Model Comparison\n(KMeans / GMM / Ridge / Ordinal, k ∈ {4, 5, 6})",
+        r"3  Model Comparison\n(KMeans / GMM / Ridge / GMM→Ridge, $k \in \{4, 5, 6\})$",
         "4  Best Configuration Selected",
         "5  Tier Assignments Written",
     ]
@@ -474,14 +474,15 @@ def fig_model_selection(features_df, X_pca, lc_train):
         model_deviances.append((f"Ridge\nk={n_tiers}", dev))
 
     # ------------------------------------------------------------------
-    # Semi-supervised: GMM probs → Ridge (RepeatedKFold 5×3)
+    # Semi-supervised: GMM one-hot → Ridge (RepeatedKFold 5×3)
     # ------------------------------------------------------------------
     for n_tiers in [4, 5, 6]:
         gmm_fig = GaussianMixture(
             n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
         )
         gmm_fig.fit(X_train)
-        X_aug = np.hstack([X_train, gmm_fig.predict_proba(X_train)])
+        gmm_one_hot = np.eye(n_tiers)[gmm_fig.predict(X_train).astype(int)]
+        X_aug = np.hstack([X_train, gmm_one_hot])
 
         oof_sum = np.zeros(n_tr)
         oof_count = np.zeros(n_tr)
@@ -492,12 +493,11 @@ def fig_model_selection(features_df, X_pca, lc_train):
             oof_count[val_idx] += 1
         oof_preds = oof_sum / oof_count
         try:
-            oof_tiers = (
-                pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(
-                    int
-                )
-                + 1
-            )
+            km_oof = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+            km_oof.fit(oof_preds.reshape(-1, 1))
+            c_ord = np.argsort(km_oof.cluster_centers_.flatten())
+            c2t = {int(c): t + 1 for t, c in enumerate(c_ord)}
+            oof_tiers = np.array([c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))])
             policy_tier = dict(zip(policy_ids_train, oof_tiers))
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
@@ -1519,13 +1519,13 @@ def fig_imputation_comparison(telem, lc_train):
     return winner, deviances
 
 
-def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
-    """Show how Ridge regression predictions are binned into 6 risk tiers.
+def fig_semisupervised_tier_assignment(features_df, X_pca, lc_train):
+    """Show how GMM→Ridge semi-supervised predictions are assigned to 6 risk tiers.
 
     Two panels:
-    - Left: policies sorted by Ridge predicted score, coloured by final tier,
-      with horizontal lines at the 5 quantile bin boundaries.
-    - Right: bar chart of policy count per tier (confirms equal-sized bins).
+    - Left: policies sorted by GMM→Ridge predicted score, coloured by final tier,
+      with vertical band boundaries learned by 1D K-means (not equal quantile bins).
+    - Right: bar chart of policy count per tier (shows natural, possibly unequal tiers).
 
     Parameters
     ----------
@@ -1538,7 +1538,7 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
 
     Saves
     -----
-    report/15_ridge_tier_assignment.png
+    report/15_gmm_ridge_tier_assignment.png
     """
     claim_by_policy = lc_train.groupby("PolicyID")["claim_amount"].mean()
     train_mask = features_df["PolicyID"].isin(claim_by_policy.index)
@@ -1547,22 +1547,28 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
     n_tiers = 6
-    reg = Ridge(alpha=1.0)
-    reg.fit(X_train, np.log(claims_train))
-    train_preds = reg.predict(X_train)
-
-    _, bin_edges = pd.qcut(train_preds, q=n_tiers, retbins=True, duplicates="drop")
-    bin_edges[0] = -np.inf
-    bin_edges[-1] = np.inf
-    tiers = np.clip(
-        pd.Series(pd.cut(train_preds, bins=bin_edges, labels=False))
-        .fillna(0)
-        .astype(int)
-        .values
-        + 1,
-        1,
-        n_tiers,
+    # Fit GMM on training policies; one-hot encode hard cluster assignments.
+    gmm = GaussianMixture(
+        n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
     )
+    gmm.fit(X_train)
+    gmm_ohe_train = np.eye(n_tiers)[gmm.predict(X_train).astype(int)]
+    X_aug_train = np.hstack([X_train, gmm_ohe_train])
+
+    reg = Ridge(alpha=1.0)
+    reg.fit(X_aug_train, np.log(claims_train))
+    train_preds = reg.predict(X_aug_train)
+
+    # Learn tier boundaries via 1D K-means (not equal quantile bins).
+    km = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+    km.fit(train_preds.reshape(-1, 1))
+    centroid_order = np.argsort(km.cluster_centers_.flatten())
+    cluster_to_tier = {int(c): t + 1 for t, c in enumerate(centroid_order)}
+    tiers = np.array([cluster_to_tier[int(c)] for c in km.predict(train_preds.reshape(-1, 1))])
+
+    # Boundary values: midpoints between adjacent sorted centroids
+    sorted_centroids = np.sort(km.cluster_centers_.flatten())
+    boundaries = (sorted_centroids[:-1] + sorted_centroids[1:]) / 2
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
 
@@ -1583,13 +1589,13 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
             zorder=3,
         )
 
-    # Draw bin boundary lines (skip ±inf)
-    for edge in bin_edges[1:-1]:
+    # Draw K-means tier boundary lines
+    for edge in boundaries:
         ax_left.axhline(edge, color="#555555", linewidth=1.2, linestyle="--", alpha=0.6)
 
-    ax_left.set_xlabel("Policy rank (sorted by Ridge score)", fontsize=11)
-    ax_left.set_ylabel("Ridge Predicted Claim Amount", fontsize=11)
-    ax_left.set_title("Step 1 - Sort by Ridge Score", fontsize=12, fontweight="bold")
+    ax_left.set_xlabel("Policy rank (sorted by GMM→Ridge score)", fontsize=11)
+    ax_left.set_ylabel("GMM→Ridge Predicted Log Claim Amount", fontsize=11)
+    ax_left.set_title("Step 1 - Sort by GMM→Ridge Score", fontsize=12, fontweight="bold")
     ax_left.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
 
     # Right panel - policy count per tier
@@ -1613,16 +1619,17 @@ def fig_ridge_tier_assignment(features_df, X_pca, lc_train):
     ax_right.set_xlabel("Risk Tier", fontsize=11)
     ax_right.set_ylabel("Number of Policies", fontsize=11)
     ax_right.set_title(
-        "Step 2 - Quantile Bins → 6 Tiers", fontsize=12, fontweight="bold"
+        "Step 2 - K-means Learned Boundaries → 6 Tiers", fontsize=12, fontweight="bold"
     )
 
     fig.suptitle(
-        "Ridge Regression → Discrete Risk Tier Assignment",
-        fontsize=14,
+        "GMM→Ridge Semi-Supervised → Discrete Risk Tier Assignment\n"
+        "(one-hot GMM features · K-means learned tier boundaries)",
+        fontsize=13,
         fontweight="bold",
     )
     fig.tight_layout()
-    path = os.path.join(REPORT_DIR, "15_ridge_tier_assignment.png")
+    path = os.path.join(REPORT_DIR, "15_gmm_ridge_tier_assignment.png")
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(f"  Saved {path}")
@@ -1647,7 +1654,7 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     - KMeans k=5
     - GBClassifier k=4  (StratifiedKFold OOF)
     - Ridge k=6  (RepeatedKFold OOF)
-    - OrdinalClassifier k=6  (statsmodels OrderedModel, StratifiedKFold OOF)
+    - GMM→Ridge k=6  (semi-supervised, chosen model)
 
     Saves
     -----
@@ -1790,46 +1797,50 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
     method_devs.append(d)
     method_maes.append(m)
 
-    # OrdinalClassifier k=6 (statsmodels OrderedModel, StratifiedKFold OOF)
-    # Tier labels are re-derived per fold from training-fold claims only.
+    # GMM→Ridge k=6 (semi-supervised, chosen model)
     n_tiers = 6
-    categories = list(range(1, n_tiers + 1))
-    global_tiers_ord = (
-        pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(int)
-        + 1
-    )
-    oof_tiers = np.zeros(n_tr, dtype=int)
-    skf_ord = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-    for tri, vli in skf_ord.split(X_tr, global_tiers_ord):
-        fold_tier_labels = (
-            pd.qcut(
-                claims_train[tri], q=n_tiers, labels=False, duplicates="drop"
-            ).astype(int)
-            + 1
+    rkf2 = RepeatedKFold(n_splits=5, n_repeats=3, random_state=42)
+    oof_sum2 = np.zeros(n_tr)
+    oof_count2 = np.zeros(n_tr)
+    for tri, vli in rkf2.split(X_tr):
+        # Re-fit GMM on fold's training subset to avoid leakage; one-hot encode.
+        gmm_fold = GaussianMixture(
+            n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
         )
-        y_tr = pd.Series(
-            pd.Categorical(fold_tier_labels, categories=categories, ordered=True)
+        gmm_fold.fit(X_tr[tri])
+        X_fold_tr = np.hstack(
+            [X_tr[tri], np.eye(n_tiers)[gmm_fold.predict(X_tr[tri]).astype(int)]]
         )
-        ord_cv = OrderedModel(y_tr, X_tr[tri], distr="logit")
-        try:
-            ord_res = ord_cv.fit(method="bfgs", disp=False, maxiter=200)
-            proba = ord_res.predict(X_tr[vli])
-            oof_tiers[vli] = proba.argmax(axis=1) + 1
-        except Exception:
-            oof_tiers[vli] = global_tiers_ord[vli]
-    df = lc_train.copy()
-    df["driver_risk_tier"] = (
-        df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers))).astype(str)
-    )
-    d, m = _held_out(df)
-    method_names.append("Ordinal\nk=6")
+        X_fold_vl = np.hstack(
+            [X_tr[vli], np.eye(n_tiers)[gmm_fold.predict(X_tr[vli]).astype(int)]]
+        )
+        reg2 = Ridge(alpha=1.0)
+        reg2.fit(X_fold_tr, np.log(claims_train[tri]))
+        oof_sum2[vli] += reg2.predict(X_fold_vl)
+        oof_count2[vli] += 1
+    oof_preds2 = oof_sum2 / oof_count2
+    try:
+        # Learn tier boundaries via 1D K-means (not equal quantile bins).
+        km2 = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+        km2.fit(oof_preds2.reshape(-1, 1))
+        c_ord2 = np.argsort(km2.cluster_centers_.flatten())
+        c2t2 = {int(c): t + 1 for t, c in enumerate(c_ord2)}
+        oof_tiers2 = np.array([c2t2[int(c)] for c in km2.predict(oof_preds2.reshape(-1, 1))])
+        df = lc_train.copy()
+        df["driver_risk_tier"] = (
+            df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers2))).astype(str)
+        )
+        d, m = _held_out(df)
+    except Exception:
+        d, m = float("nan"), float("nan")
+    method_names.append("GMM→Ridge\nk=6")
     method_devs.append(d)
     method_maes.append(m)
 
     # ---- Plot ----
     palette = sns.color_palette("pastel")
     _BASE_COLOR = "#aec6e8"
-    _ORD_COLOR = "#ffaacc"
+    _SS_COLOR = "#80cbc4"  # teal for the chosen GMM→Ridge model
 
     def _bar_colors(values, use_green_for_best=True):
         valid = [v for v in values if not np.isnan(v)]
@@ -1838,8 +1849,8 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
         for i, (name, val) in enumerate(zip(method_names, values)):
             if use_green_for_best and val == best_val:
                 cols.append(sns.color_palette("Set2")[2])
-            elif "Ordinal" in name:
-                cols.append(_ORD_COLOR)
+            elif "GMM→Ridge" in name:
+                cols.append(_SS_COLOR)
             elif "Baseline" in name:
                 cols.append(_BASE_COLOR)
             else:
@@ -1895,7 +1906,7 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
 
     legend_patches = [
         mpatches.Patch(color=_BASE_COLOR, label="Baseline (no tier)"),
-        mpatches.Patch(color=_ORD_COLOR, label="OrdinalClassifier"),
+        mpatches.Patch(color=_SS_COLOR, label="GMM→Ridge (chosen model)"),
         mpatches.Patch(color=sns.color_palette("Set2")[2], label="Best"),
     ]
     axes[0].legend(handles=legend_patches, fontsize=8, loc="upper right")
@@ -1940,7 +1951,7 @@ def main():
     fig_quantile_encoding(telem)
     fig_quantile_level_selection(telem, lc_train)
     fig_imputation_comparison(telem, lc_train)
-    fig_ridge_tier_assignment(features_df, X_pca, lc_train)
+    fig_semisupervised_tier_assignment(features_df, X_pca, lc_train)
     fig_glm_held_out_comparison(features_df, X_pca, lc_train)
 
     print(f"\nAll figures saved to {REPORT_DIR}/")

@@ -1,14 +1,16 @@
 """End-to-end pipeline runner.
 
-Runs the three pipeline stages in sequence:
+Runs the two pipeline stages in sequence:
 
-  1. classify_drivers  - engineer features from telematics, select the best
-                          clustering model, assign driver_risk_tier to every
-                          policy in LC_train.csv and LC_test.csv.
-  2. fit_loss_cost     - fit the fixed Gamma-GLM with driver_risk_tier and
-                          produce test-set predictions in
-                          data/LC_test_predictions.csv.
-  3. generate_report   - produce all 11 PNG figures in report/.
+  1. train            - engineer features from telematics, assign
+                        driver_risk_tier using the chosen production model
+                        (SemiSupervised GMM→Ridge, k=6), fit the Gamma-GLM,
+                        and produce test-set predictions in
+                        data/LC_test_predictions.csv.
+  2. generate_report  - produce all 16 PNG figures in report/.
+
+For model selection / exploration, run src_model_selection/classify_drivers.py
+or classify_drivers.py directly.
 
 Usage
 -----
@@ -19,9 +21,8 @@ import random
 
 import numpy as np
 
-from classify_drivers import run_classification
-from fit_loss_cost import run_model
 from generate_report import main as run_report
+from train import main as run_train
 
 
 def _banner(step: int, total: int, title: str) -> None:
@@ -34,15 +35,11 @@ def main():
     np.random.seed(0)
     random.seed(0)
 
-    _banner(1, 3, "Driver classification")
-    run_classification()
+    _banner(1, 2, "Production training (SemiSupervised GMM→Ridge, k=6)")
+    run_train()
 
     print()
-    _banner(2, 3, "Loss cost GLM")
-    run_model()
-
-    print()
-    _banner(3, 3, "Report generation")
+    _banner(2, 2, "Report generation")
     run_report()
 
     print()

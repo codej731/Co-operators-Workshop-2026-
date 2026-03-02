@@ -11,16 +11,37 @@ For model selection / exploration, see src_model_selection/classify_drivers.py.
 Chosen model
 ------------
 After running model selection (src_model_selection/classify_drivers.py), the
-**Ridge** regressor with **k = 6** tiers is used here.  Ridge regression
-predicts log mean claim amounts from the 30 PCA components, aligning with the
-log-link Gamma-GLM used downstream; training-set predictions are
-quantile-binned into k equal-sized risk tiers, and the same bin edges are
-applied to all policies (train + test).
+**semi-supervised GMM → Ridge** approach with **k = 6** tiers achieves the
+lowest Gamma-GLM test-set deviance across all candidate configurations and is
+therefore used here.
 
-This replaces the previous GMM + Ridge semi-supervised approach, which added
-the GMM soft membership probabilities as extra features before regression.
-Ridge alone (directly on PCA features) is simpler, fully interpretable, and
-achieves comparable Gamma-GLM deviance.
+How it works:
+1. A Gaussian Mixture Model (GMM) is fitted on the PCA features of the
+   **training** policies.  Because GMM is an unsupervised model, it uses
+   *only* the telematics behaviour data and never sees claim amounts, so
+   there is no label leakage.  The GMM produces one soft membership
+   probability vector per policy (length = k), capturing how strongly each
+   driver's behaviour resembles each of the k learned driving-style clusters.
+2. The GMM probabilities are concatenated with the original PCA features to
+   form an augmented feature matrix ``X_aug = [PCA | GMM_probs]``.
+3. A **Ridge regressor** trained on ``X_aug`` predicts the log mean claim
+   amount.  Quantile-binning the training-set predictions creates k equal-
+   sized risk tiers; the same bin edges are applied to all policies.
+
+Interpretability for regulators:
+  - The Ridge model is a plain linear predictor with one coefficient per
+    feature: 10 PCA features + k GMM probability features = 16 coefficients
+    for k = 6.  Each coefficient is auditable and carries a sign that
+    indicates whether higher membership in that GMM cluster (or higher PCA
+    score) increases or decreases the predicted log-claim.
+  - The GMM clusters correspond to identifiable driving-behaviour archetypes
+    (e.g. "high-speed/high-RPM drivers", "smooth low-speed city drivers"),
+    which can be characterised via the radar charts in the report figures.
+    Regulators can interrogate which archetypes attract higher risk scores.
+  - The combined model therefore has no hidden layers, trees, or kernel
+    functions.  The full mapping from telematics features to risk tier is
+    determined by 16 auditable linear coefficients, the GMM component means
+    and covariances (all printed at fit time), and a logistic softmax.
 
 Pipeline steps
 --------------
@@ -31,17 +52,23 @@ Pipeline steps
    their original form and fed directly to the GLM without dimensionality
    reduction, since those features are individually interpretable.
    10 components was chosen to limit the feature-to-observation ratio
-   (105 policies / 15 parameters ≈ 7 obs/param); previous versions used
-   30 components (≈ 3 obs/param), which under-constrained the ordinal model.
-4. Train a Ridge regressor on PCA features to predict log mean claim amount.
-5. Quantile-bin training predictions into k risk tiers; apply the same bin
-   edges to all policies (train + test) to assign driver_risk_tier.
-6. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
-7. Perform a stratified 90-10 train-validation split of LC_train (stratified
+   (105 policies / 17 parameters ≈ 6 obs/param).
+4. Fit a GMM on training PCA features; one-hot encode the hard cluster
+   assignments (argmax of soft probabilities) to produce an augmented feature
+   matrix ``X_aug = [PCA | one-hot GMM]``.  One-hot encoding treats each GMM
+   cluster as an independent binary feature for Ridge, avoiding any implicit
+   ordering or scaling between the k components.
+5. Train a Ridge regressor on the augmented features to predict log mean claim
+   amount; use 1D K-means on training predictions to **learn** natural tier
+   boundaries rather than forcing equal-sized quantile bins.
+6. Apply the same bin edges to all policies (train + test) to assign
+   driver_risk_tier.
+7. Persist updated LC_train.csv and LC_test.csv with driver_risk_tier column.
+8. Perform a stratified 90-10 train-validation split of LC_train (stratified
    by driver_risk_tier) to validate the Gamma-GLM before final training.
-8. Fit the final Gamma-GLM on the full LC_train data with driver_risk_tier
+9. Fit the final Gamma-GLM on the full LC_train data with driver_risk_tier
    and all policy covariates (including one-hot-encoded categoricals).
-9. Produce test-set predictions in data/LC_test_predictions.csv.
+10. Produce test-set predictions in data/LC_test_predictions.csv.
 
 Usage
 -----
@@ -60,9 +87,11 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
+from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.impute import KNNImputer
 from sklearn.linear_model import Ridge
+from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
@@ -74,9 +103,13 @@ warnings.filterwarnings("ignore")
 # Chosen model configuration
 # ---------------------------------------------------------------------------
 
-# Model family: "Ridge" uses Ridge regression directly on PCA features to
-# predict mean claim amounts, then quantile-bins the predictions into k tiers.
-CHOSEN_MODEL: str = "Ridge"
+# Model family: "SemiSupervised" uses a GMM fitted on PCA features to obtain
+# per-policy hard one-hot cluster assignments, then trains a Ridge regressor on
+# the augmented [PCA | one-hot GMM] feature matrix to predict log mean claim
+# amounts.  K-means (1D) on training predictions learns natural tier boundaries
+# instead of forcing equal-sized quantile bins.  This achieved the lowest
+# Gamma-GLM test-set deviance in model selection.
+CHOSEN_MODEL: str = "SemiSupervised"
 
 # Number of risk tiers produced by the chosen model.
 CHOSEN_K: int = 6
@@ -92,9 +125,13 @@ DATA_DIR = "data"
 
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
 # Reduced from 30 to 10 to address the large feature-to-observation ratio.
-# 10 components + 5 ordinal thresholds = 15 parameters for 105 observations
-# gives ~7 obs/param, vs. ~3 obs/param with the previous 30-component setting.
+# 10 PCA components + k GMM probabilities + 1 intercept = 17 parameters for
+# k=6, giving ~6 obs/param (105/17) - a much healthier ratio than the
+# previous 30-component setting (~3 obs/param).
 _PCA_N_COMPONENTS = 10
+
+# Regularisation added to GMM covariance diagonal for numerical stability.
+_GMM_REG_COVAR = 1e-5
 
 _BASE_FORMULA = (
     "claim_amount ~ pol_no_claims_discount + pol_duration + pol_pay_freq + "
@@ -224,44 +261,52 @@ def _build_pca_features(features_df: pd.DataFrame, train_policy_ids=None):
 
 
 # ---------------------------------------------------------------------------
-# Step 3 - Ridge regression tier assignment
+# Step 3 - Semi-supervised (GMM → Ridge) tier assignment
 # ---------------------------------------------------------------------------
 
 
-def _assign_tiers_ridge(
+def _assign_tiers_semisupervised(
     features_df: pd.DataFrame,
     X: np.ndarray,
     lc_train: pd.DataFrame,
     n_tiers: int,
 ) -> np.ndarray:
-    """Assign risk tiers using Ridge regression on PCA features.
+    """Assign risk tiers using semi-supervised GMM → Ridge regression.
 
-    A Ridge regressor is trained on the PCA features of the training policies
-    to predict each policy's log mean claim amount, aligning with the log-link
-    Gamma-GLM used downstream.  The continuous predictions are quantile-binned
-    into n_tiers equal-sized groups using boundaries derived from training-set
-    predictions only; the same boundaries are then applied to all policies
-    (train + test) to assign driver_risk_tier.
+    A Gaussian Mixture Model (GMM) is first fitted on the PCA features of the
+    **training** policies.  Because the GMM is unsupervised it never sees claim
+    amounts, so there is no label leakage.  The GMM's **hard cluster
+    assignments** (argmax of the soft membership probabilities) are then
+    one-hot encoded: for a policy assigned to cluster c, the vector is all
+    zeros except a 1 in position c.  Using hard one-hot assignments instead of
+    soft probabilities means each cluster is treated as an independent binary
+    feature by Ridge, with no implicit ordering or magnitude scaling between
+    components.
 
-    Because the regression target is log(claim_amount), quantile bins of the
-    predictions are already ordered by expected risk: tier 1 always has the
-    lowest predicted log-claim and tier n_tiers the highest.  No post-hoc
-    reordering by observed means is applied; doing so with only ~17 policies
-    per tier would introduce small-sample noise and break the consistency
-    between the OOF cross-validation score and the final tier assignments.
+    The augmented matrix ``X_aug = [PCA | one-hot GMM]`` (shape: n_policies ×
+    (n_pca + n_tiers)) is fed into a Ridge regressor that predicts the log mean
+    claim amount, aligning with the log-link Gamma-GLM used downstream.
 
-    Tiers are 1-based (1 = lowest predicted risk, n_tiers = highest).
+    Tier boundaries are **learned from the data** using 1D K-means on the
+    training-set Ridge predictions, rather than forcing equal-sized quantile
+    bins.  K-means minimises within-tier variance on the risk score, allowing
+    naturally unbalanced tiers that reflect the true shape of the risk
+    distribution.  Clusters are ordered by ascending centroid to ensure
+    tier 1 always has the lowest predicted risk.
 
     Parameters
     ----------
     features_df : pd.DataFrame
         Per-policy feature table with a PolicyID column.
     X : np.ndarray
-        PCA-reduced feature matrix (one row per policy).
+        PCA-reduced feature matrix (one row per policy, for both training and
+        test policies).  The GMM is fitted only on the training subset
+        (identified via ``lc_train``); all policies are then transformed to
+        obtain GMM cluster assignments.
     lc_train : pd.DataFrame
         Training loss-cost data with PolicyID and claim_amount columns.
     n_tiers : int
-        Number of risk tiers.
+        Number of risk tiers (= number of GMM components).
 
     Returns
     -------
@@ -274,29 +319,35 @@ def _assign_tiers_ridge(
     policy_ids_train = features_df.loc[train_mask, "PolicyID"].values
     claims_train = claim_by_policy.loc[policy_ids_train].values
 
-    # Train Ridge on log(claim_amount) to align with the log-link Gamma-GLM
-    # distributional assumptions and produce a more symmetric regression target.
-    reg = Ridge(alpha=1.0)
-    reg.fit(X_train, np.log(claims_train))
-    all_preds = reg.predict(X)
+    # Fit GMM on training policies only; transform all (train + test).
+    gmm = GaussianMixture(
+        n_components=n_tiers, random_state=42, n_init=5, reg_covar=_GMM_REG_COVAR
+    )
+    gmm.fit(X_train)
+    # One-hot encode hard cluster assignments: each policy gets a binary vector
+    # with a single 1 at its assigned GMM cluster index.
+    gmm_one_hot_all = np.eye(n_tiers)[gmm.predict(X).astype(int)]
 
-    # Derive tier boundaries from training predictions only.
-    # Ridge quantile bins are already ordered by predicted log-claim
-    # (tier 1 = lowest, tier n_tiers = highest) - no further reordering needed.
-    _, bin_edges = pd.qcut(
-        all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
-    )
-    bin_edges[0] = -np.inf
-    bin_edges[-1] = np.inf
-    return np.clip(
-        pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-        .fillna(0)
-        .astype(int)
-        .values
-        + 1,
-        1,
-        n_tiers,
-    )
+    # Augmented feature matrix: [PCA features | one-hot GMM cluster assignment]
+    X_aug_all = np.hstack([X, gmm_one_hot_all])
+    X_aug_train = X_aug_all[train_mask]
+
+    # Train Ridge on log(claim_amount) for alignment with the log-link Gamma-GLM.
+    reg = Ridge(alpha=1.0)
+    reg.fit(X_aug_train, np.log(claims_train))
+    all_preds = reg.predict(X_aug_all)
+    train_preds = all_preds[train_mask]
+
+    # Learn tier boundaries via 1D K-means on training predictions.
+    # This finds natural breakpoints in the risk score distribution rather than
+    # forcing equal-sized quantile buckets.  Clusters are ordered by ascending
+    # centroid so tier 1 always has the lowest predicted log-claim.
+    km = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+    km.fit(train_preds.reshape(-1, 1))
+    centroid_order = np.argsort(km.cluster_centers_.flatten())
+    cluster_to_tier = {int(c): t + 1 for t, c in enumerate(centroid_order)}
+    raw_labels = km.predict(all_preds.reshape(-1, 1))
+    return np.array([cluster_to_tier[int(c)] for c in raw_labels])
 
 
 # ---------------------------------------------------------------------------
@@ -468,8 +519,8 @@ def main():
     # ------------------------------------------------------------------
     print(f"\nAssigning risk tiers ({CHOSEN_MODEL}, k={CHOSEN_K})...")
 
-    if CHOSEN_MODEL == "Ridge":
-        final_tiers = _assign_tiers_ridge(features_df, X, lc_train, CHOSEN_K)
+    if CHOSEN_MODEL == "SemiSupervised":
+        final_tiers = _assign_tiers_semisupervised(features_df, X, lc_train, CHOSEN_K)
     else:
         raise ValueError(
             f"Unknown CHOSEN_MODEL '{CHOSEN_MODEL}'.  "

@@ -888,7 +888,7 @@ def _run_ordinal_classifier(
 
 
 # ---------------------------------------------------------------------------
-# Semi-supervised: GMM soft probabilities + supervised learner
+# Semi-supervised: GMM one-hot cluster assignments + supervised learner
 # ---------------------------------------------------------------------------
 
 
@@ -900,25 +900,27 @@ def _run_semisupervised(
     cv_splits: int = 5,
     cv_repeats: int = 3,
 ) -> tuple[np.ndarray, float]:
-    """Assign risk tiers via GMM-augmented Ridge regression (semi-supervised).
+    """Assign risk tiers via GMM one-hot + Ridge regression (semi-supervised).
 
-    A GMM fitted on the **training** policies provides per-policy soft cluster
-    membership probabilities (``n_components = n_tiers``).  These encode
-    unsupervised behavioral structure without using any claim-amount labels,
-    so no label leakage occurs when they are used as additional features in
-    the downstream supervised learner.
+    A GMM fitted on the **training** policies provides per-policy hard cluster
+    assignments (``n_components = n_tiers``).  These are one-hot encoded into
+    binary indicator vectors so each cluster is treated as an independent
+    feature by the downstream Ridge regressor, with no implicit ordering or
+    magnitude scaling between components.  No claim-amount labels are used,
+    so there is no label leakage.
 
-    The augmented feature matrix ``X_aug = [PCA | GMM_probs]`` is fed into
-    a **Ridge regressor** that predicts the continuous mean claim amount.
-    Because the regression target is the raw continuous claim amount, the
-    model output is inherently ordered — no separate ordering step is needed.
+    The augmented feature matrix ``X_aug = [PCA | one-hot GMM]`` is fed into
+    a **Ridge regressor** that predicts the continuous log mean claim amount.
+
+    Tier boundaries are **learned from the data** using 1D K-means on the
+    averaged OOF predictions, rather than forcing equal-sized quantile bins.
 
     **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
-    (``cv_splits`` × ``cv_repeats``).  OOF claim predictions are averaged
-    across repeats and then quantile-binned into ``n_tiers`` ordered tiers.
+    (``cv_splits`` × ``cv_repeats``).  OOF log-claim predictions are averaged
+    across repeats before K-means tier assignment.
 
     The final model is retrained on all training policies; tier boundaries
-    are derived from training-set predictions only.
+    are learned from training-set predictions only.
 
     Parameters
     ----------
@@ -942,16 +944,18 @@ def _run_semisupervised(
     claims_train = claim_by_policy.loc[policy_ids_train].values
     n_train = len(policy_ids_train)
 
-    # GMM fitted on training policies only to avoid label leakage via features
+    # GMM fitted on training policies only to avoid label leakage via features.
+    # One-hot encode hard assignments: each policy gets a binary vector with a
+    # single 1 at its GMM cluster index.
     gmm = GaussianMixture(
         n_components=n_tiers, random_state=42, n_init=5, reg_covar=GMM_REG_COVAR
     )
     gmm.fit(X_train_all)
-    gmm_probs_all = gmm.predict_proba(X)  # (n_all_policies, n_tiers)
-    gmm_probs_train = gmm_probs_all[train_mask]  # (n_train, n_tiers)
+    gmm_one_hot_all = np.eye(n_tiers)[gmm.predict(X).astype(int)]
+    gmm_one_hot_train = gmm_one_hot_all[train_mask]
 
-    X_aug_all = np.hstack([X, gmm_probs_all])
-    X_aug_train = np.hstack([X_train_all, gmm_probs_train])
+    X_aug_all = np.hstack([X, gmm_one_hot_all])
+    X_aug_train = np.hstack([X_train_all, gmm_one_hot_train])
 
     # RepeatedKFold: each policy receives cv_repeats OOF predictions averaged.
     # Predicting log(claim_amount) aligns with the log-link Gamma-GLM used
@@ -968,39 +972,33 @@ def _run_semisupervised(
     oof_preds = oof_sum / oof_count
 
     try:
-        oof_tiers = (
-            pd.qcut(oof_preds, q=n_tiers, labels=False, duplicates="drop").astype(int)
-            + 1
-        )
+        # Learn OOF tier boundaries via 1D K-means (not equal quantile bins).
+        km_oof = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+        km_oof.fit(oof_preds.reshape(-1, 1))
+        centroid_order = np.argsort(km_oof.cluster_centers_.flatten())
+        c2t = {int(c): t + 1 for t, c in enumerate(centroid_order)}
+        oof_tiers = np.array([c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))])
         policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
         cv_deviance = _glm_test_deviance(df_oof, extra_cats=["driver_risk_tier"])
-    except Exception:
+    except (ValueError, RuntimeError):
         cv_deviance = float("inf")
 
     # Final model retrained on all training policies
     reg_final = Ridge(alpha=1.0)
     reg_final.fit(X_aug_train, log_claims_train)
     all_preds = reg_final.predict(X_aug_all)
+    train_preds = all_preds[train_mask]
     try:
-        _, bin_edges = pd.qcut(
-            all_preds[train_mask], q=n_tiers, retbins=True, duplicates="drop"
-        )
-        bin_edges[0] = -np.inf
-        bin_edges[-1] = np.inf
-        final_tiers_arr = (
-            pd.Series(pd.cut(all_preds, bins=bin_edges, labels=False))
-            .fillna(0)
-            .astype(int)
-            + 1
-        )
-        raw_tiers = np.clip(final_tiers_arr.values, 1, n_tiers)
-        # Re-order tier labels so that tier 1 has the lowest observed mean
-        # claim amount in the training set and tier n_tiers the highest.
-        tier_map = _order_by_claim_mean(raw_tiers, features_df, lc_train)
-        final_tiers = np.array([tier_map.get(t, t) for t in raw_tiers])
-    except ValueError:
+        # Learn final tier boundaries via 1D K-means on training predictions.
+        km_final = KMeans(n_clusters=n_tiers, random_state=42, n_init=10)
+        km_final.fit(train_preds.reshape(-1, 1))
+        centroid_order = np.argsort(km_final.cluster_centers_.flatten())
+        c2t = {int(c): t + 1 for t, c in enumerate(centroid_order)}
+        raw_tiers = np.array([c2t[int(c)] for c in km_final.predict(all_preds.reshape(-1, 1))])
+        final_tiers = raw_tiers
+    except (ValueError, RuntimeError):
         final_tiers = np.ones(len(features_df), dtype=int)
 
     return final_tiers, cv_deviance
