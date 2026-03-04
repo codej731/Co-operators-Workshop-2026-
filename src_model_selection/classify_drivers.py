@@ -665,7 +665,7 @@ def _run_semisupervised(
     The augmented feature matrix ``X_aug = [PCA | GMM_probs]`` is fed into
     a **Ridge regressor** that predicts the continuous mean claim amount.
     Because the regression target is the raw continuous claim amount, the
-    model output is inherently ordered — no separate ordering step is needed.
+    model output is inherently ordered - no separate ordering step is needed.
 
     **Model selection** uses :class:`~sklearn.model_selection.RepeatedKFold`
     (``cv_splits`` × ``cv_repeats``).  OOF claim predictions are averaged
