@@ -206,7 +206,8 @@ def fig_pipeline_overview():
     steps = [
         "1  Telematics Signals\n(speed, accel, RPM, …)",
         "2  Standardisation + PCA\n(10 components)",
-        r"3  Model Comparison\n(KMeans / GMM / Ridge / GMM→Ridge, $k \in \{4, 5, 6\})$",
+        "3  Model Comparison\n"
+        + r"(KMeans / GMM / Ridge / GMM→Ridge, $k \in \{4, 5, 6\})$",
         "4  Best Configuration Selected",
         "5  Tier Assignments Written",
     ]
@@ -414,6 +415,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
     # Tier labels are re-derived per fold from training-fold claims only
     # to prevent the response from leaking into the label construction.
     # ------------------------------------------------------------------
+    """
     for n_tiers in [4, 5, 6]:
         global_tiers = (
             pd.qcut(claims_train, q=n_tiers, labels=False, duplicates="drop").astype(
@@ -444,6 +446,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         except (np.linalg.LinAlgError, ValueError):
             dev = float("nan")
         model_deviances.append((f"GBClassifier\nk={n_tiers}", dev))
+    """
 
     # ------------------------------------------------------------------
     # Ordinal regression: Ridge only (RepeatedKFold 5×3)
@@ -497,7 +500,9 @@ def fig_model_selection(features_df, X_pca, lc_train):
             km_oof.fit(oof_preds.reshape(-1, 1))
             c_ord = np.argsort(km_oof.cluster_centers_.flatten())
             c2t = {int(c): t + 1 for t, c in enumerate(c_ord)}
-            oof_tiers = np.array([c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))])
+            oof_tiers = np.array(
+                [c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))]
+            )
             policy_tier = dict(zip(policy_ids_train, oof_tiers))
             df = lc_train.copy()
             df["driver_risk_tier"] = df["PolicyID"].map(policy_tier).astype(str)
@@ -571,7 +576,7 @@ def fig_model_selection(features_df, X_pca, lc_train):
         for i in range(len(labels_x))
     ]
 
-    fig, ax = plt.subplots(figsize=(18, 6))
+    fig, ax = plt.subplots(figsize=(14, 6))
     bars = ax.bar(labels_x, deviances, color=colors, edgecolor="#888888", width=0.6)
     ax.axhline(
         baseline_dev,
@@ -1564,7 +1569,9 @@ def fig_semisupervised_tier_assignment(features_df, X_pca, lc_train):
     km.fit(train_preds.reshape(-1, 1))
     centroid_order = np.argsort(km.cluster_centers_.flatten())
     cluster_to_tier = {int(c): t + 1 for t, c in enumerate(centroid_order)}
-    tiers = np.array([cluster_to_tier[int(c)] for c in km.predict(train_preds.reshape(-1, 1))])
+    tiers = np.array(
+        [cluster_to_tier[int(c)] for c in km.predict(train_preds.reshape(-1, 1))]
+    )
 
     # Boundary values: midpoints between adjacent sorted centroids
     sorted_centroids = np.sort(km.cluster_centers_.flatten())
@@ -1595,7 +1602,9 @@ def fig_semisupervised_tier_assignment(features_df, X_pca, lc_train):
 
     ax_left.set_xlabel("Policy rank (sorted by GMM→Ridge score)", fontsize=11)
     ax_left.set_ylabel("GMM→Ridge Predicted Log Claim Amount", fontsize=11)
-    ax_left.set_title("Step 1 - Sort by GMM→Ridge Score", fontsize=12, fontweight="bold")
+    ax_left.set_title(
+        "Step 1 - Sort by GMM→Ridge Score", fontsize=12, fontweight="bold"
+    )
     ax_left.legend(title="Risk Tier", fontsize=9, title_fontsize=9)
 
     # Right panel - policy count per tier
@@ -1825,7 +1834,9 @@ def fig_glm_held_out_comparison(features_df, X_pca, lc_train):
         km2.fit(oof_preds2.reshape(-1, 1))
         c_ord2 = np.argsort(km2.cluster_centers_.flatten())
         c2t2 = {int(c): t + 1 for t, c in enumerate(c_ord2)}
-        oof_tiers2 = np.array([c2t2[int(c)] for c in km2.predict(oof_preds2.reshape(-1, 1))])
+        oof_tiers2 = np.array(
+            [c2t2[int(c)] for c in km2.predict(oof_preds2.reshape(-1, 1))]
+        )
         df = lc_train.copy()
         df["driver_risk_tier"] = (
             df["PolicyID"].map(dict(zip(policy_ids_train, oof_tiers2))).astype(str)

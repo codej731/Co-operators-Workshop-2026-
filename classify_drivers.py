@@ -977,7 +977,9 @@ def _run_semisupervised(
         km_oof.fit(oof_preds.reshape(-1, 1))
         centroid_order = np.argsort(km_oof.cluster_centers_.flatten())
         c2t = {int(c): t + 1 for t, c in enumerate(centroid_order)}
-        oof_tiers = np.array([c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))])
+        oof_tiers = np.array(
+            [c2t[int(c)] for c in km_oof.predict(oof_preds.reshape(-1, 1))]
+        )
         policy_oof_map = dict(zip(policy_ids_train, oof_tiers))
         df_oof = lc_train.copy()
         df_oof["driver_risk_tier"] = df_oof["PolicyID"].map(policy_oof_map).astype(str)
@@ -996,7 +998,9 @@ def _run_semisupervised(
         km_final.fit(train_preds.reshape(-1, 1))
         centroid_order = np.argsort(km_final.cluster_centers_.flatten())
         c2t = {int(c): t + 1 for t, c in enumerate(centroid_order)}
-        raw_tiers = np.array([c2t[int(c)] for c in km_final.predict(all_preds.reshape(-1, 1))])
+        raw_tiers = np.array(
+            [c2t[int(c)] for c in km_final.predict(all_preds.reshape(-1, 1))]
+        )
         final_tiers = raw_tiers
     except (ValueError, RuntimeError):
         final_tiers = np.ones(len(features_df), dtype=int)

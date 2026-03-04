@@ -951,7 +951,7 @@ def run_classification():
     print("\nComparing clustering models...")
     results = []
 
-    for n_clusters in [4, 5, 6]:
+    for n_clusters in [5, 6]:
         for model_name, clf in [
             ("KMeans", KMeans(n_clusters=n_clusters, random_state=42, n_init=10)),
             (
@@ -994,7 +994,7 @@ def run_classification():
     # Ordinal regressors × k ∈ {4, 5, 6}  (Ridge / ElasticNet, RepeatedKFold)
     # ------------------------------------------------------------------
     print("\nComparing ordinal regression models (Ridge/ElasticNet, RepeatedKFold)...")
-    for n_tiers in [4, 5, 6]:
+    for n_tiers in [5, 6]:
         reg_labels, dev = _run_regressor(features_df, X, lc_train, n_tiers)
         print(f"  Ridge Regressor k={n_tiers}: deviance = {dev:.4f}")
         results.append(
@@ -1011,7 +1011,7 @@ def run_classification():
     # Semi-supervised × k ∈ {4, 5, 6}  (GMM probs + Ridge)
     # ------------------------------------------------------------------
     print("\nComparing semi-supervised models (GMM probs + Ridge)...")
-    for n_tiers in [4, 5, 6]:
+    for n_tiers in [5, 6]:
         ss_labels, dev = _run_semisupervised(features_df, X, lc_train, n_tiers)
         print(f"  SemiSupervised k={n_tiers}: deviance = {dev:.4f}")
         results.append(
@@ -1028,7 +1028,7 @@ def run_classification():
     # Ordinal classifier × k ∈ {4, 5, 6}  (statsmodels OrderedModel logit)
     # ------------------------------------------------------------------
     print("\nComparing ordinal classifier models (statsmodels OrderedModel)...")
-    for n_tiers in [4, 5, 6]:
+    for n_tiers in [5, 6]:
         ord_labels, dev = _run_ordinal_classifier(features_df, X, lc_train, n_tiers)
         print(f"  OrdinalClassifier k={n_tiers}: deviance = {dev:.4f}")
         results.append(
