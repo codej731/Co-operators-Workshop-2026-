@@ -72,7 +72,7 @@ os.makedirs(REPORT_DIR, exist_ok=True)
 TIER_COLORS = {str(t): sns.color_palette("pastel")[t - 1] for t in range(1, 7)}
 
 # ---------------------------------------------------------------------------
-# Shared constants (must match classify_drivers.py)
+# Shared constants (must match train.py)
 # ---------------------------------------------------------------------------
 
 _QUANTILE_LEVELS = np.linspace(0, 1, 21)
