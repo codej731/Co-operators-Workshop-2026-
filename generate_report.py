@@ -203,60 +203,110 @@ def build_pca_space(telem, lc_train):
 
 
 def fig_pipeline_overview():
-    steps = [
-        "1  Telematics Signals\n(speed, accel, RPM, …)",
-        "2  Standardisation + PCA\n(10 components)",
-        "3  Model Comparison\n"
-        + r"(KMeans / GMM / Ridge / GMM→Ridge, $k \in \{4, 5, 6\})$",
-        "4  Best Configuration Selected",
-        "5  Tier Assignments Written",
-    ]
-
-    box_width, box_height = 5.5, 1.2
-    cx = FIGSIZE[0] / 2
-    n_steps = len(steps)
-    y_top, y_bottom = 8.0, 1.5
-    step_gap = (y_top - y_bottom) / (n_steps - 1)
-    y_positions = [y_top - i * step_gap for i in range(n_steps)]
     palette = sns.color_palette("pastel")
+    c_data, c_feat, c_model, c_output = palette[0], palette[1], palette[2], palette[3]
 
-    fig, ax = plt.subplots(figsize=FIGSIZE)
-    ax.set_xlim(0, FIGSIZE[0])
-    ax.set_ylim(0, FIGSIZE[0] - 1)
+    fw, fh = 11, 10
+    fig, ax = plt.subplots(figsize=(fw, fh))
+    ax.set_xlim(0, fw)
+    ax.set_ylim(0, fh)
     ax.axis("off")
 
-    for i, (title, y) in enumerate(zip(steps, y_positions)):
-        color = palette[i % len(palette)]
+    bw, bh = 3.6, 0.8  # default box size
+
+    def _box(cx, cy, label, color, w=bw, h=bh, bold=False):
         rect = mpatches.FancyBboxPatch(
-            (cx - box_width / 2, y - box_height / 2),
-            box_width,
-            box_height,
+            (cx - w / 2, cy - h / 2),
+            w,
+            h,
             boxstyle="round,pad=0.1",
             linewidth=1.4,
             edgecolor="#888888",
             facecolor=color,
         )
         ax.add_patch(rect)
+        wt = "bold" if bold else "normal"
         ax.text(
             cx,
-            y,
-            title,
+            cy,
+            label,
             ha="center",
             va="center",
-            fontsize=11,
-            fontweight="bold",
+            fontsize=10,
+            fontweight=wt,
             multialignment="center",
         )
 
-        # Arrow down to next step
-        if i < n_steps - 1:
-            y_next = y_positions[i + 1]
-            ax.annotate(
-                "",
-                xy=(cx, y_next + box_height / 2),
-                xytext=(cx, y - box_height / 2),
-                arrowprops=dict(arrowstyle="->", color="#555555", lw=1.5),
-            )
+    def _arr(x0, y0, x1, y1, cs="arc3,rad=0"):
+        ax.annotate(
+            "",
+            xy=(x1, y1),
+            xytext=(x0, y0),
+            arrowprops=dict(
+                arrowstyle="->", color="#555555", lw=1.5, connectionstyle=cs
+            ),
+        )
+
+    def _lbl(x, y, txt):
+        ax.text(
+            x,
+            y,
+            txt,
+            ha="center",
+            va="center",
+            fontsize=8,
+            color="#555555",
+            style="italic",
+            bbox=dict(
+                boxstyle="round,pad=0.12",
+                facecolor="white",
+                edgecolor="none",
+                alpha=0.85,
+            ),
+            zorder=5,
+        )
+
+    hh = bh / 2  # half-height
+
+    # Row 1 – inputs
+    _box(3.0, 9.0, "1  Telematics Signals\n(speed, accel, RPM, \u2026)", c_data)
+    _box(8.5, 9.0, "LC Data\n(claims + covariates)", c_data)
+
+    # Row 2 – feature engineering
+    _box(3.0, 7.5, "2  Quantile Vectors + PCA\n(10 components)", c_feat)
+
+    # Row 3 – candidate models (wide)
+    _box(
+        4.0,
+        5.8,
+        "3  Candidate Tier Models\n"
+        "KMeans \u00b7 GMM \u00b7 Ridge \u00b7 GMM\u2009\u2192\u2009Ridge \u00b7 Ordinal",
+        c_model,
+        w=5.5,
+        h=1.0,
+        bold=True,
+    )
+
+    # Row 4 – tiers
+    _box(3.5, 4.0, "4  Risk Tiers (1\u20136)", c_output)
+
+    # Row 5 – GLM
+    _box(8.0, 2.8, "Gamma-GLM\n(tiers + rating factors)", c_model, w=3.8)
+
+    # Row 6 – deviance / output
+    _box(5.5, 1.2, "5  Best Configuration\nSelected", c_output, w=4.0, bold=True)
+
+    # Arrows
+    _arr(3.0, 9.0 - hh, 3.0, 7.5 + hh)  # telem → features
+    _arr(3.0, 7.5 - hh, 4.0, 5.8 + 0.5)  # features → models
+    _arr(8.5, 9.0 - hh, 4.0 + 2.75, 5.8 + 0.5, cs="arc3,rad=0.25")  # LC claims → models
+    _lbl(7.5, 7.5, "claim amounts")
+    _arr(4.0, 5.8 - 0.5, 3.5, 4.0 + hh)  # models → tiers
+    _arr(3.5 + bw / 2, 4.0, 8.0 - 3.8 / 2, 2.8 + hh, cs="arc3,rad=-0.15")  # tiers → GLM
+    _lbl(5.8, 3.6, "tier covariate")
+    _arr(8.5, 9.0 - hh, 8.0 + 1.2, 2.8 + hh, cs="arc3,rad=-0.2")  # LC covariates → GLM
+    _lbl(9.5, 6.0, "policy / driver /\nvehicle factors")
+    _arr(8.0, 2.8 - hh, 5.5 + 2.0, 1.2 + hh, cs="arc3,rad=-0.1")  # GLM → best config
 
     ax.set_title("Pipeline Overview", fontsize=14, fontweight="bold", pad=12)
     fig.tight_layout()
