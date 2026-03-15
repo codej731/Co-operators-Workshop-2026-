@@ -235,19 +235,23 @@ The following limitations are acknowledged for transparency and should be addres
 ## Files
 
 ```
-├── run_all.py                      # End-to-end runner (train → report)
-├── train.py                        # Production training: features → tiers → GLM → predictions
-├── predict.py                      # Apply trained pipeline to new/unseen data
-├── generate_report.py              # Report figure generation (16 PNGs)
-├── pipeline_graphic.py             # Pipeline overview diagram generation
+├── run_all.py                        # End-to-end runner (train → report)
+├── train.py                          # Production training: features → tiers → GLM → predictions
+├── predict.py                        # Apply trained pipeline to new/unseen data
+├── generate_report.py                # Report figure generation (16 PNGs)
+├── pipeline_graphic.py               # Pipeline overview diagram generation
+├── fit_loss_cost.py                  # Gamma-GLM fitting utility
 ├── src/
-│   └── data/loaders.py             # Data loading utilities
+│   └── data/loaders.py               # Data loading utilities
 ├── src_model_selection/
-│   └── classify_drivers.py         # Exploratory model selection (not used in production)
+│   └── classify_drivers.py           # Exploratory model selection (not used in production)
 ├── data/
 │   ├── dataset_part_{1,2,3}.parquet  # Raw telematics data
-│   ├── LC_train.csv                  # Training loss-cost data (with risk tiers)
-│   ├── LC_test.csv                   # Test loss-cost data (with risk tiers)
-│   └── LC_test_predictions.csv       # Test-set predicted claim amounts
-└── report/                           # Generated PNG figures (01-16)
+│   ├── LC_train.csv                  # Training loss-cost data
+│   ├── LC_test.csv                   # Test loss-cost data
+│   └── DataDictionary.txt            # Column descriptions
+├── report/                           # Generated PNG figures (01-16)
+└── Presentation/
+    ├── demo.tex                      # LaTeX Beamer slides
+    └── sty/                          # Metropolis Beamer theme
 ```

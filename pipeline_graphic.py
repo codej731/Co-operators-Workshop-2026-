@@ -1,8 +1,8 @@
 """Generate pipeline overview graphics for the insurance pricing project.
 
-Produces two PNGs in the repository root:
-  pipeline_overview_1_model_selection.png  - src_model_selection / classify_drivers.py
-  pipeline_overview_2_training.png         - train.py (production)
+Produces two PNGs in the report/ directory:
+  report/pipeline_overview_1_model_selection.png  - src_model_selection / classify_drivers.py
+  report/pipeline_overview_2_training.png         - train.py (production)
 
 The diagrams show the **non-linear** data flow: two data sources feed into
 different stages, PCA branches into GMM and the augmented feature matrix,
@@ -13,6 +13,8 @@ Usage
 -----
     python pipeline_graphic.py
 """
+
+import os
 
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
@@ -260,7 +262,7 @@ def fig_model_selection():
 
     _legend(ax)
     plt.tight_layout(pad=0.5)
-    out = "pipeline_overview_1_model_selection.png"
+    out = os.path.join("report", "pipeline_overview_1_model_selection.png")
     fig.savefig(out, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print(f"Pipeline graphic saved to {out}")
     plt.close(fig)
@@ -429,7 +431,7 @@ def fig_training():
 
     _legend(ax)
     plt.tight_layout(pad=0.5)
-    out = "pipeline_overview_2_training.png"
+    out = os.path.join("report", "pipeline_overview_2_training.png")
     fig.savefig(out, dpi=150, bbox_inches="tight", facecolor=fig.get_facecolor())
     print(f"Pipeline graphic saved to {out}")
     plt.close(fig)

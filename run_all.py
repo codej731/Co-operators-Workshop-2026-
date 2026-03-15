@@ -10,7 +10,6 @@ Runs the two pipeline stages in sequence:
   2. generate_report  - produce all 16 PNG figures in report/.
 
 For model selection / exploration, run src_model_selection/classify_drivers.py.
-or classify_drivers.py directly.
 
 Usage
 -----

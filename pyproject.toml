@@ -1,2 +1,8 @@
+[project]
+name = "cooperators-telematics-risk-model"
+version = "1.0.0"
+description = "Telematics-based driver risk tier model for insurance pricing (McMaster × Co-operators 2026)"
+requires-python = ">=3.11"
+
 [tool.isort]
 profile = "black"
