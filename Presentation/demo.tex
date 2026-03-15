@@ -1,0 +1,739 @@
+\documentclass[10pt,aspectratio=1610,handout]{beamer}
+
+\usetheme[progressbar=frametitle]{metropolis}
+\usepackage{appendixnumberbeamer}
+\usepackage[numbers,sort&compress]{natbib}
+\bibliographystyle{plainnat}
+
+\usepackage{booktabs}
+\usepackage[scale=2]{ccicons}
+
+\newcommand{\bm}[1]{\boldsymbol{#1}}
+
+\usepackage{etoolbox}
+\AtBeginEnvironment{enumerate}{\setlength{\itemsep}{2em}}
+
+
+\usepackage{xspace}
+\newcommand{\themename}{\textbf{\textsc{metropolis}}\xspace}
+
+\title{Cooperators Case Competition 2026}
+\subtitle{A data-driven approach to accurate and interpretable insurance pricing}
+\date{}
+\author{Author}
+\institute{McMaster University, Department of Mathematics and Statistics}
+
+\begin{document}
+
+\maketitle
+
+
+
+
+\begin{frame}{The Problem}
+    % {
+    \begin{center}
+    \textbf{\textit{Can we use telematics data to better inform risk modelling in insurance?}}
+    \end{center}
+    % }
+    \pause
+    \vspace{2em}
+    
+    We provide a \textbf{positive} answer to this question.
+
+    \vspace{1em}
+    \pause
+    Our goal: show Company ABC \textbf{why} and \textbf{how} to implement telematics
+    data, balancing actuarial rigour with business value.
+\end{frame}
+
+
+\begin{frame}{What is Telematics?}
+    \textbf{Telematics} = on-board vehicle sensors that record how a person drives.
+
+    \vspace{1em}
+    \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{What is measured}
+      \begin{itemize}
+        \item \textbf{Speed} (GPS km/h)
+        \item \textbf{Acceleration \& braking} (g-force: $x, y, z$)
+        \item \textbf{Engine behaviour} (RPM, load, throttle)
+        \item \textbf{Fuel efficiency} (km/L)
+        \item \textbf{Trip duration \& distance}
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.5\textwidth}
+      \textbf{Why it matters}
+      \begin{itemize}
+        \item Measures \emph{actual driving behaviour}, not proxies
+        \item Rewards safe drivers with lower premiums
+        \item Provides data traditional rating variables cannot capture
+      \end{itemize}
+    \end{column}
+    \end{columns}
+\end{frame}
+
+
+\begin{frame}{Why Should ABC Adopt Telematics?}
+    \begin{enumerate}[<+->]
+        \item \textbf{Better risk segmentation} -- price more accurately by
+              observing \emph{how} people drive, not just \emph{who} they are
+        \item \textbf{Attract and retain safe drivers} -- competitive
+              discount for low-risk policyholders
+        \item \textbf{Avoid adverse selection} -- if competitors offer
+              telematics discounts and ABC does not, safe drivers leave ABC's
+              book while risky drivers remain
+        \item \textbf{If ABC is the only company \emph{with} telematics} --
+              first-mover advantage attracts the best risks
+    \end{enumerate}
+\end{frame}
+
+
+\begin{frame}{The Solution}
+    \textbf{Our Plan}
+    \begin{enumerate}[<+->]
+        \item Identify risk indicators in telematics data contributing to larger claim amounts
+        \item Order policies by learning and predicting claim amount
+        \item Assign risk tiers by aggregating similar policies
+    \end{enumerate}
+
+    \vspace{1em}
+  \textbf{Considerations}
+  \begin{itemize}[<+->]
+    \item Extract additional predictive power beyond traditional rating factors
+    \item Add interpretability for regulatory and stakeholder transparency
+    \item Ensure model robustness with small-sample safeguards (PCA, Ridge regularization)
+  \end{itemize}
+\end{frame}
+
+
+
+
+\begin{frame}{Pipeline}
+\begin{figure}
+    \centering
+    \includegraphics[width=0.85\linewidth]{../report/01_pipeline_overview.png}
+\end{figure}
+\end{frame}
+
+
+
+
+\section{Data \& Exploratory Analysis}
+
+\begin{frame}{Understanding the Variables}
+    \begin{columns}[T]
+    \begin{column}{0.55\textwidth}
+      \textbf{Key signals used}
+      \begin{itemize}
+        \item \textbf{GPS speed} -- how fast the vehicle travels
+        \item \textbf{Accelerometer} ($x$, $y$, $z$) -- hard braking, sharp turns, road bumps
+        \item \textbf{RPM \& engine load} -- aggressive driving patterns
+        \item \textbf{Throttle position} -- sudden acceleration events
+        \item \textbf{Fuel efficiency (km/L)} -- proxy for smooth vs.\ erratic driving
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.45\textwidth}
+      \textbf{Most useful variables}
+      \begin{itemize}
+        \item \textbf{Speed quantiles} -- tail behaviour (e.g.\ 95th percentile) separates risky drivers
+        \item \textbf{Z-axis acceleration} -- captures hard braking events
+        \item \textbf{RPM upper quantiles} -- indicates aggressive driving style
+      \end{itemize}
+    \end{column}
+    \end{columns}
+\end{frame}
+
+
+\begin{frame}{Handling Time and Multiple Trips}
+    \begin{itemize}[<+->]
+        \item Each policy has \textbf{multiple trips} of varying length
+        \item We aggregate \textbf{across all trips per driver} using quantile-vector
+              encoding (next section), capturing the full distribution of behaviour
+        \item Trip-level timestamps are used to count the \textbf{number of trips}
+              per driver (included as a feature)
+        \item \textbf{Abrupt coordinate changes} (e.g.\ GPS jumps between trips)
+              are naturally handled: quantile encoding is invariant to
+              trip ordering and transition artefacts
+        \item Implausible values (e.g.\ 24-hour continuous trips, physically
+              impossible axis spins) are flagged and removed during preprocessing
+    \end{itemize}
+\end{frame}
+
+
+\begin{frame}{Data Quality \& Validation}
+    \textbf{How do we ensure telematics data is accurate?}
+    \begin{itemize}[<+->]
+        \item \textbf{Range checks}: speed $> 250$ km/h, RPM $> 10{,}000$, load $> 100\%$
+              flagged as sensor errors
+        \item \textbf{Duration checks}: trips exceeding 24 hours are treated as
+              recording errors and excluded
+        \item \textbf{Missing data}: KNN imputation ($k=5$) chosen over median
+              imputation based on test-set deviance
+        \item \textbf{Robustness}: Quantile encoding is inherently resistant to
+              individual outlier readings -- a single extreme value barely moves the
+              quantile profile
+    \end{itemize}
+\end{frame}
+
+
+\begin{frame}{Imputation: KNN vs. Median}
+    \begin{figure}
+        \centering
+        \includegraphics[width=0.85\linewidth]{../report/14_imputation_comparison.png}
+    \end{figure}
+    KNN imputation ($k=5$) yields lower test-set deviance than median imputation.
+\end{frame}
+
+
+
+
+\section{Feature Engineering}
+
+
+
+
+\begin{frame}{Quantile-Vector Encoding}
+    \textbf{Q:} How can we aggregate the telematics data to distinguish between drivers who:
+      \begin{itemize}[<+->]
+        \item \emph{Occasionally} drive at 140 km/h, vs.
+        \item \emph{Consistently} drive at 110 km/h?
+      \end{itemize}
+
+    \vspace{1em}
+
+    \textbf{A:} Capture the \emph{entire distribution} of each signal per driver
+    using a quantile grid.
+\end{frame}
+
+
+
+
+\begin{frame}{Extracting Quantile Distributions from Telemetry}
+    \begin{figure}
+        \centering
+        \includegraphics[width=1\linewidth]{../report/12_quantile_encoding.png}
+    \end{figure}
+\end{frame}
+
+
+\begin{frame}{Principal Component Analysis}
+    \begin{itemize}[<+->]
+        \item \textbf{Goal}: Extract indicators of risky driving behaviour
+        \item \textbf{Interpretable}: Exact linear coefficients are available
+        \item \textbf{Robustness}: Reduces noise, limits feature-to-observation ratio to ${\sim}6$ obs/param
+    \end{itemize}
+
+    \vspace{3em}
+    \textbf{For non-technical stakeholders}: PCA compresses 190 measurements into
+    10 ``driving style summaries.''  The first summary captures overall
+    \emph{driving intensity}; the second captures \emph{types} of aggressive
+    behaviour (hard braking vs.\ high throttle).
+
+    89.7\% variance retained
+\end{frame}
+
+\begin{frame}{PCA: Explained Variance}
+\begin{figure}
+        \centering
+        \includegraphics[width=0.95\linewidth]{../report/02_pca_explained_variance.png}
+    \end{figure}
+        
+\end{frame}
+
+
+\begin{frame}{PCA: Driver Groups}
+    \begin{figure}
+        \centering
+        \includegraphics[width=0.95\linewidth]{../report/03_pca_scatter.png}
+    \end{figure}
+\end{frame}
+
+
+
+\begin{frame}{Model Selection}
+    \begin{enumerate}
+          \item Baseline (no risk tier)
+          \item K-Means
+          \item Gaussian Mixture Models
+          \item Ridge Regression and Quantile Binning
+          \item Ordinal Logistic Regression
+    \end{enumerate}
+\end{frame}
+
+
+\begin{frame}{Model Evaluation: Deviance}
+
+
+    $$
+D 
+  = 2 \sum_{i=1}^{n} \left[ \ln\!\left(\frac{\hat{\mu}_i}{y_i}\right) + \frac{y_i - \hat{\mu}_i}{\hat{\mu}_i} \right]
+$$
+
+\begin{itemize}
+\item $y_i$ is the \textit{observed} claim amount for policy $i$,
+\item $\hat{\mu}_i$ is the \textit{predicted} claim amount from the Gamma-GLM
+
+
+\vspace{1em}
+Why not MSE?
+- overweights large claims - scale blind
+\end{itemize}
+\end{frame}
+
+
+\begin{frame}{Model Comparison: Held Out Deviance}
+    \begin{figure}
+        \centering
+        \includegraphics[width=1\linewidth]{../report/04_model_selection_deviance.png}
+    \end{figure}
+\end{frame}
+
+
+
+
+\begin{frame}{GMM-Ridge Hybrid: GMM}
+    \begin{itemize}[<+->]
+        \item On training PCA features only, predict groups
+        \[
+            c_i 
+            = 
+            \arg\max_{k \in \{1,\ldots,K\}}
+            \frac{\pi_k\;\mathcal{N}(X_i;\,\bm{\mu}_k,\,\Sigma_k)}
+       {\displaystyle\sum_{j=1}^{K}\pi_j\;\mathcal{N}(X_i;\,\bm{\mu}_j,\,\Sigma_j)}
+        \]
+        \item Hard Assignment:
+        \[\bm{g}_i \;=\; \bm{e}_{c_i} \;\in\; \{0,1\}^K,\qquad
+       \mathbf{g}_i = [\mathbf{1}_{\{c_i = k\}}]_{k=1}^K\]
+    \end{itemize}
+\end{frame}
+
+
+\begin{frame}{GMM-Ridge Hybrid: Ridge}
+    We concatenate the loss cost training data $X$ with the GMM assignments for each policy:
+    \[
+        Z_i = [X_i \mid \mathbf{g}_i].
+    \]
+    Matricizing forms the design matrix $Z$. A ridge regressor is fit on the policies to predict $\log(\hat y_i)$:
+    \[
+      \hat{\bm{\beta}}
+      \;=\;
+      \operatorname{argmin}_{\bm{\beta} \in \mathbb{R}^{D+K}}
+      \left[
+        \sum_{i \in \mathcal{T}}
+          \Bigl(\log \bar{y}_i - Z_i\, \bm{\beta}\Bigr)^2
+        \;+\;
+        \alpha\, \|\bm{\beta}\|_2^2
+      \right],
+      \quad \alpha = 1.
+    \]
+    We obtain a continuous scalar risk-score:
+    \[
+        \hat s_i = Z_i \hat{\bm{\beta}}.
+    \]
+\end{frame}
+
+
+
+\begin{frame}{Risk Tier Assignment: Learning the Decision Boundary}
+    \begin{enumerate}[<+->]
+        \item With scores, we can order our customers by risk
+        \item How to sort customers into bins which best characterize riskiness?
+    \end{enumerate}
+
+    \vspace{2em}
+    \begin{itemize}[<+->]
+        \item Split based on quantiles?
+        \item Learn decision boundary?
+    \end{itemize}
+\end{frame}
+
+\begin{frame}{Risk Tier Assignment: KMeans on Scores}
+    Finds centroids $m_1, \ldots, m_K \in \mathbb{R}$
+    to minimize intra-cluster sum of squares:
+    \[
+      \min_{m_1,\ldots,m_K \in \mathbb{R}}
+      \sum_{i \in \mathcal{T}}
+      \min_{k \in \{1,\ldots,K\}} \bigl(\hat{s}_i - m_k\bigr)^2
+      .
+    \]
+    After convergence, 
+    \begin{itemize}[<+->]
+    \item Sorted centroids define risk tiers,
+    \item Midpoints between centroids define risk tier boundaries.
+    \end{itemize}
+\end{frame}
+
+
+
+
+\begin{frame}{Risk Tier Assignments:Score Distribution}
+    \begin{figure}
+        \centering
+        % \includegraphics[width=0.75\linewidth]{../report/05_tier_distribution.png}
+        \includegraphics[width=1\linewidth]{../report/15_gmm_ridge_tier_assignment.png}
+    \end{figure}
+\end{frame}
+
+
+
+\begin{frame}{Risk Tier Assignments: Claim Amounts}
+\begin{figure}
+        \centering
+        \includegraphics[width=0.75\linewidth]{../report/06_claim_by_tier.png}
+    \end{figure}
+        
+\end{frame}
+
+
+\begin{frame}{Gamma-GLM Loss Cost Model}
+    The learned risk tiers are fed to the Gamma-GLM Loss Cost Model
+
+    \begin{figure}
+        \centering
+        \includegraphics[width=0.75\linewidth]{../report/07_glm_coefficients.png}
+    \end{figure}
+
+
+       { 
+       \begin{center}
+       Log-Scale Coefficient vs. Tier 1 Baseline
+        
+        {\scriptsize(exp(coef) is expected claim multiplier of Tier 1)}
+        
+        \end{center}
+        }
+\end{frame}
+
+
+\begin{frame}{Performance Improvement}
+\begin{figure}
+        \centering
+        \includegraphics[width=0.75\linewidth]{../report/08_deviance_improvement.png}
+    \end{figure}
+        
+\end{frame}
+
+\begin{frame}{In-Sample Performance}
+    \begin{figure}
+        \centering
+        \includegraphics[width=1\linewidth]{../report/09_predicted_vs_actual.png}
+    \end{figure}
+\end{frame}
+
+
+
+% \begin{frame}{Out-of-Sample Performance}
+%     \begin{figure}
+%         \centering
+%         \includegraphics[width=1\linewidth]{../report/16_glm_held_out_comparison.png}
+%     \end{figure}
+% \end{frame}
+
+
+\begin{frame}{Policy Profiles}
+\begin{figure}
+        \centering
+        \includegraphics[width=\linewidth]{../report/11_tier_signal_distributions.png}
+    \end{figure}
+        
+\end{frame}
+
+
+
+\begin{frame}{From Telematics Scores to Rate Changes}
+    \begin{enumerate}[<+->]
+        \item Telematics data $\rightarrow$ quantile features $\rightarrow$ PCA
+              $\rightarrow$ GMM-Ridge \textbf{risk score}
+        \item 1D K-Means bins scores into \textbf{6 ordered tiers}
+        \item Tiers enter the Gamma-GLM as a \textbf{categorical rating factor}
+        \item GLM coefficients directly yield \textbf{multiplicative rate relativities}:
+              \[
+                \text{Rate relativity for Tier } k = \exp(\hat\beta_k)
+              \]
+        \item Example: if $\hat\beta_6 = 0.45$, Tier 6 pays $\exp(0.45) \approx 1.57\times$
+              the base rate (57\% surcharge)
+    \end{enumerate}
+\end{frame}
+
+
+\begin{frame}{What Traditional Work Could Telematics Replace?}
+    \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{Traditional proxies for driving risk}
+      \begin{itemize}
+        \item Driver age and experience
+        \item Annual mileage (self-reported)
+        \item Territory / postal code
+        \item Vehicle type and age
+        \item Claims history
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.5\textwidth}
+      \textbf{Telematics advantage}
+      \begin{itemize}
+        \item Directly measures \emph{behaviour}
+        \item Two drivers of the same age and territory can have very different risk profiles
+        \item Can \emph{complement} existing factors or gradually \emph{replace} proxies like territory
+      \end{itemize}
+    \end{column}
+    \end{columns}
+
+    \vspace{1em}
+    \pause
+    \textbf{Key insight}: Age and territory are proxies for driving style.
+    Telematics measures driving style \emph{directly}.
+\end{frame}
+
+
+% ===========================================================================
+%   SECTION 7 – BUSINESS CASE
+% ===========================================================================
+\section{Business Case}
+
+
+
+ \begin{frame}{How could a telematics program be beneficial to an insurance company?}
+ \begin{enumerate}[<+->]
+         \item \textbf{Better risk selection}: Telematics provides a direct, objective measure of how someone drives
+     \item \textbf{Reduced claims costs}: Drivers who know they are being monitored tend to drive more safely (Observation Effect)
+      \item \textbf{Policyholder Retention}: Good drivers who receive lower premiums through a telematics program are less likely to leave
+        \item \textbf{Fraud detection}: Telematics data can verify the circumstances of a claim
+        \item \textbf{New product innovation}: Telematics data can usage-based insurance products that can attract new customers.
+        
+    \end{enumerate}
+ \end{frame}
+
+
+\begin{frame}{Impact of Adverse Selection}
+    \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{Company ABC is the ONLY Insurer without telematics program}
+      \begin{itemize}
+        \item {Good drivers leave}
+        \item {loss ratio deteriorates}
+        \item {Rate spiral}
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.5\textwidth}
+      \textbf{Company ABC is the ONLY insurer with a telematics program}
+      \begin{itemize}
+        \item {First-mover advantage}
+        \item {Information asymmetry}
+        \item {Market share growth}
+      \end{itemize}
+    \end{column}
+    \end{columns}
+\end{frame}
+
+
+
+\begin{frame}{Measuring Success of a Telematics Program}
+    \begin{itemize}[<+->]
+        \item \textbf{Loss ratio improvement}: compare loss ratios for
+              telematics-enrolled vs.\ non-enrolled segments
+        \item \textbf{Customer retention}: safe drivers stay when rewarded --
+              track renewal rates by tier
+        \item \textbf{New business mix}: monitor whether telematics attracts
+              better risks over time
+        \item \textbf{Model lift}: track GLM deviance reduction as
+              telematics data volume grows
+        \item \textbf{Customer engagement}: app usage, safe driving
+              improvements over policy term
+    \end{itemize}
+\end{frame}
+
+
+\begin{frame}{Discount, Surcharge, or Hybrid?}
+    \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{Recommended: Hybrid approach}
+      \begin{itemize}
+        \item \textbf{Discount} for Tiers 1--3 (safe drivers) -- attracts good risks
+        \item \textbf{Revenue-neutral base} at Tier 4
+        \item \textbf{Surcharge} for Tiers 5--6 (risky drivers) -- ensures rate adequacy
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.5\textwidth}
+      \textbf{Regulatory considerations}
+      \begin{itemize}
+        \item Ontario: FSRA requires filed and approved rating algorithms
+        \item Surcharges face more regulatory scrutiny than discounts
+        \item \textbf{Opt-in structure} mitigates privacy and fairness concerns
+        \item Some jurisdictions restrict surcharges -- initial launch could be discount-only
+      \end{itemize}
+    \end{column}
+    \end{columns}
+\end{frame}
+
+
+\begin{frame}{How Can ABC Differentiate?}
+    \begin{enumerate}[<+->]
+        \item \textbf{Transparency}: show drivers their own telematics score
+              and tips to improve -- builds trust
+        \item \textbf{Interpretable model}: our pipeline uses linear methods
+              (PCA, Ridge, GLM) -- fully auditable, unlike black-box competitors
+        \item \textbf{Customer feedback loop}: real-time driving insights via
+              a mobile app encourage safer behaviour
+        \item \textbf{Gradual rollout}: start with opt-in discount program,
+              expand as data grows and customer trust is established
+    \end{enumerate}
+\end{frame}
+
+
+
+
+% ===========================================================================
+%   SECTION 8 – Actuarial/Pricing
+% ===========================================================================
+
+\section{Actuarial/Pricing}
+
+\begin{frame}{Translating Telematics Scores to Rate Changes}
+    The translation follows a clear, auditable chain:
+    \begin{enumerate}[<+->]
+        \item \textbf{Feature Engineering}: Raw telematics $\rightarrow$ 190D Quantile features
+        \item \textbf{Dimensionality Reduction}: Quantile features $\rightarrow$ 10 PCA components
+        \item \textbf{Scoring}: PCA + GMM $\rightarrow$ Continuous risk score via Ridge regression
+        \item \textbf{Tiering}: 1D K-means bins continuous scores into 6 ordered risk tiers
+        \item \textbf{Pricing}: Risk tiers enter the Gamma-GLM, yielding multiplicative rate relativities:
+              $$ \text{Relativity}_k = \exp(\beta_k) $$
+    \end{enumerate}
+\end{frame}
+
+\begin{frame}{Rate Relativity and Validation}
+    \begin{itemize}[<+->]
+        \item \textbf{Actionable Rate Impact}: The GLM coefficient translates directly to premium adjustments relative to the baseline
+        \item \textbf{Example}: If $\beta_6 = 0.35$, then Tier 6 drivers have an expected claim amount that is $\exp(0.35) \approx 1.42\times$ higher than the baseline (a 42\% rate increase)
+        \item \textbf{Actuarial Validation}: Confidence intervals plotted against our GLM coefficients confirm a monotonic increase (Tier 1 $<$ Tier 2 $<$ \dots $<$ Tier 6)
+    \end{itemize}
+\end{frame}
+
+\begin{frame}{What Traditional Actuarial Work Could Telematics Replace?}
+    \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{Traditional Proxies}
+      \begin{itemize}
+        \item \textbf{Territory / Postal Code}: Proxies for congestion and road quality
+        \item \textbf{Age / Gender}: Proxies for risk appetite and maturity
+        \item \textbf{Annual Mileage}: Relies on self-reporting
+        \item \textbf{Claims History}: A lagging indicator (updates only \emph{after} a loss)
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.52\textwidth}
+      \textbf{Telematics Direct Measurement}
+      \begin{itemize}
+        \item Captures \emph{where} and \emph{how} someone drives directly
+        \item Measures actual driving behaviour (speed, braking, acceleration)
+        \item Exact exposure (kilometers driven)
+        \item A leading indicator (identifies dangerous driving \emph{before} a claim occurs)
+      \end{itemize}
+    \end{column}
+    \end{columns}
+
+    \vspace{1.5em}
+    \pause
+    \textbf{Key Insight}: Traditional rating variables are indirect proxies that are increasingly challenged on fairness grounds. Telematics measures actual behaviour directly, yielding a more accurate and equitable pricing model.
+\end{frame}
+
+
+
+% ===========================================================================
+%   SECTION 9 – ETHICS & PRIVACY
+% ===========================================================================
+\section{Ethics \& Privacy}
+
+\begin{frame}{Is Telematics Fair?}
+    \begin{columns}[T]
+    \begin{column}{0.5\textwidth}
+      \textbf{Arguments for fairness}
+      \begin{itemize}
+        \item Prices based on \emph{actual behaviour}, not demographics
+        \item Rewards safe driving regardless of age, gender, or location
+        \item More equitable than proxies that may correlate with
+              socioeconomic status
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.5\textwidth}
+      \textbf{Concerns to address}
+      \begin{itemize}
+        \item \textbf{Access}: not all drivers have compatible vehicles
+        \item \textbf{Consent}: must be voluntary and informed
+        \item \textbf{Data security}: sensor data must be encrypted and
+              access-controlled
+        \item \textbf{Transparency}: drivers should understand how their
+              score is calculated
+      \end{itemize}
+    \end{column}
+    \end{columns}
+
+    \vspace{1em}
+    \pause
+    \textbf{Our position}: Telematics is fair \emph{when implemented responsibly}
+    with opt-in consent, transparent scoring, and robust data governance.
+\end{frame}
+
+
+\begin{frame}{Privacy \& Data Governance}
+    \begin{itemize}[<+->]
+        \item \textbf{Data minimization}: collect only signals needed for scoring
+              (speed, acceleration, RPM) -- no GPS location tracking required
+        \item \textbf{Aggregation}: our model uses per-driver \emph{quantile summaries},
+              not raw trip traces -- individual trip details are not stored long-term
+        \item \textbf{Retention policy}: raw data deleted after feature extraction;
+              only aggregated profiles retained
+        \item \textbf{Regulatory compliance}: align with PIPEDA (Canada),
+              FSRA guidelines, and emerging data protection frameworks
+        \item \textbf{Opt-in model}: participation is voluntary -- no penalty for
+              declining
+    \end{itemize}
+\end{frame}
+
+
+% ===========================================================================
+%   SECTION 10 – RECOMMENDATION & CONCLUSION
+% ===========================================================================
+\section{Recommendation}
+
+\begin{frame}{Our Recommendation to Company ABC}
+    \begin{enumerate}[<+->]
+        \item \textbf{Implement telematics} as an opt-in program using 6 risk tiers
+        \item \textbf{Start with discounts} for the safest tiers to attract good risks
+              and build customer trust
+        \item \textbf{Use our interpretable pipeline} (PCA $\rightarrow$ GMM-Ridge $\rightarrow$ GLM)
+              for regulatory transparency
+        \item \textbf{Measure success} via loss ratio, retention, and model lift
+        \item \textbf{Scale gradually}: as data volume grows, expand to hybrid
+              discount/surcharge and explore additional signals
+    \end{enumerate}
+
+    \vspace{1em}
+    \pause
+    \begin{center}
+    \textbf{Telematics lets ABC price based on \emph{how} people drive --}\\
+    \textbf{not just \emph{who} they are.}
+    \end{center}
+\end{frame}
+
+
+\begin{frame}[standout]
+    Questions?
+\end{frame}
+
+
+
+
+
+
+
+% \begin{frame}{Exemplos de bibliografia}
+%     \cite{Knuth92}, \citet{ConcreteMath}, \citeauthor{Er01}.
+% \end{frame}
+
+% \begin{frame}[allowframebreaks]{References}
+%   \bibliography{demo}
+%   %\bibliographystyle{abbrv}
+% \end{frame}
+
+\end{document}

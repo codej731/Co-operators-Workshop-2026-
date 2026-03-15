@@ -1,0 +1,117 @@
+# ----- Project-specific -----
+data/Telematics.csv
+*.code-workspace
+
+# Generated pipeline outputs (reproducible via run_all.py)
+data/LC_test_predictions.csv
+data/risk_tier_classification.csv
+data/new_predictions.csv
+pipeline_overview_*.png
+
+# ----- Python -----
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[codz]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py.cover
+.hypothesis/
+.pytest_cache/
+cover/
+
+# Translations
+*.mo
+*.pot
+
+# Logs
+*.log
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# Environments
+.env
+.envrc
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Type checkers
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+cython_debug/
+
+# Linters / formatters
+.ruff_cache/
+
+# PyPI
+.pypirc
+
+# ----- IDEs / Editors -----
+.idea/
+.vscode/
+.spyderproject
+.spyproject
+.ropeproject
+.cursorignore
+.cursorindexingignore
+
+# ----- LaTeX build artifacts -----
+Presentation/*.aux
+Presentation/*.fdb_latexmk
+Presentation/*.fls
+Presentation/*.log
+Presentation/*.nav
+Presentation/*.out
+Presentation/*.pdf
+Presentation/*.snm
+Presentation/*.toc
+Presentation/*.synctex.gz
+Presentation/*.bbl
+Presentation/*.blg
+Presentation/*.bcf
+Presentation/*.run.xml
